@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Production build outputs
+dist/
+release/
+out/
+build/
+
+# Local User Data and Cache
+UserData/
+*.log
+build_log*.txt
+grep_results.txt
+transcript_search.txt
+
+# Heavy binary executables (exceeds or close to GitHub 100MB limit)
+# Note: Download ffmpeg / ffprobe separately for production releases
+bin/ffmpeg.exe
+bin/ffprobe.exe
+
+# Environment & Temp files
+.env
+.env.local
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Editor configs
+.vscode/
+.idea/

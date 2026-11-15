@@ -1,0 +1,9 @@
+@echo off
+echo Cleaning up...
+rmdir /s /q dist
+rmdir /s /q release
+echo Installing dependencies...
+npm install
+echo Starting SMM Suite Pro...
+npm run dev
+pause
