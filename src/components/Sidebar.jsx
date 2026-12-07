@@ -1,6 +1,9 @@
 import React, { memo, useEffect, useMemo, useState } from 'react';
 import sidebarLogo from '../assets/sidebar-logo.png';
 
+// Color-coded workspaces (same palette used by the Ctrl+K quick switcher).
+const BRAND_PALETTE = ['#60a5fa', '#34d399', '#fbbf24', '#f472b6', '#a78bfa', '#22d3ee'];
+
 // ICON SYSTEM
 const I = ({ n, s = 15, c = "currentColor", w = 1.6, style }) => {
     const d = {
@@ -8,6 +11,7 @@ const I = ({ n, s = 15, c = "currentColor", w = 1.6, style }) => {
         monitor: <><rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8M12 17v4" /></>,
         terminal: <><path d="M4 17l4-4-4-4" /><line x1="12" y1="17" x2="20" y2="17" /></>,
         download: <><path d="M12 3v13M7 11l5 5 5-5" /><path d="M5 21h14" /></>,
+        "download-cloud": <><path d="M4 15.5A6 6 0 0 1 7 4.6a6 6 0 0 1 11.7 1.6A4.5 4.5 0 0 1 18 15.5" /><path d="M12 12v9" /><path d="m8 17 4 4 4-4" /></>,
         chartLine: <><path d="M3 3v18h18" /><path d="M7 14l4-5 4 3 4-7" /></>,
         type: <><polyline points="4 7 4 4 20 4 20 7" /><line x1="9" y1="20" x2="15" y2="20" /><line x1="12" y1="4" x2="12" y2="20" /></>,
         activity: <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />,
@@ -186,6 +190,8 @@ const SIDEBAR_CSS = `
 }
 .sb.col .user-row { justify-content: center; padding: 12px 0; }
 .user-row:hover { background: var(--e2); }
+.user-row.on { background: var(--e2); box-shadow: inset 2px 0 0 var(--ind-400); }
+.user-row.on .user-name { color: var(--ind-300); }
 
 .user-avatar {
   width:32px; height:32px; border-radius:8px; flex-shrink:0;
@@ -201,7 +207,7 @@ const SIDEBAR_CSS = `
 
 const NAV_ITEMS = [
     { id: "dashboard", label: "Dashboard", icon: "grid4" },
-    { id: "downloads", label: "Browser Settings", icon: "settings" },
+    { id: "downloads", label: "Browser Settings", icon: "download" },
     { id: "command-center", label: "Command Center", icon: "terminal" },
     { id: "downloader", label: "Downloader", icon: "download-cloud" }
 ];
@@ -325,7 +331,7 @@ const Sidebar = ({
                                 onClick={() => setActiveBrandId(b.id)}
                             >
                                 <div className="brand-card">
-                                    <div className="brand-initials">
+                                    <div className="brand-initials" style={{ boxShadow: `inset 0 0 0 2px ${b.color || BRAND_PALETTE[index % BRAND_PALETTE.length]}` }} title={`Workspace color: ${b.color || BRAND_PALETTE[index % BRAND_PALETTE.length]}`}>
                                         {b.logo ? <img src={b.logo} className="brand-image" alt="" /> : getInitials(b.name)}
                                         {isCol && (on || playingBrands[b.id]) && <div className="live-pip-badge" title={playingBrands[b.id] ? "Playing Media" : "Active Profile"} />}
                                     </div>
@@ -412,7 +418,7 @@ const Sidebar = ({
 
                 {/* Footer User Profile & Toggle */}
 
-                <div className="user-row" onClick={() => { setActiveBrandId(null); onOpenSettings(); }}>
+                <div className={`user-row ${!activeBrandId && activeView === 'settings' ? 'on' : ''}`} onClick={() => { setActiveBrandId(null); onOpenSettings(); }}>
                     <div className="user-avatar">
                         {userProfile?.avatar ? <img src={userProfile.avatar} className="brand-image" alt="" /> : getInitials(userProfile?.name || "Admin")}
                     </div>

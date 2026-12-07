@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, lazy, Suspense } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
 import Sidebar from './components/Sidebar';
 import { logActivity } from './utils/activityLog';
 import { Loader2, Play, Pause, RotateCcw, Trash2, Maximize2 } from 'lucide-react';
@@ -36,9 +36,22 @@ function App() {
   const [activeTodoId, setActiveTodoId] = useState(null);
   const [timerRunning, setTimerRunning] = useState(false);
 
+  // Timer har second state badalta hai — ab localStorage sirf 10s me (ya band karne par)
+  // likha jayega. Isse har tick par JSON stringify + disk write khatam.
+  const todosRef = useRef(todos);
+  todosRef.current = todos;
+  const flushTodos = () => {
+    try { localStorage.setItem('smm-todos', JSON.stringify(todosRef.current)); } catch (_) { }
+  };
   useEffect(() => {
-    localStorage.setItem('smm-todos', JSON.stringify(todos));
-  }, [todos]);
+    const id = setInterval(flushTodos, 10000);
+    window.addEventListener('beforeunload', flushTodos);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener('beforeunload', flushTodos);
+      flushTodos();
+    };
+  }, []);
 
   useEffect(() => {
     localStorage.setItem('smm-projects', JSON.stringify(projects));
@@ -115,10 +128,79 @@ function App() {
   const [userProfile, setUserProfile] = useState({ name: 'Loading...', avatar: '' });
   const [brands, setBrands] = useState([]);
   const [playingBrands, setPlayingBrands] = useState({});
+  const [privacySettings, setPrivacySettings] = useState(null);
+  const [shieldStats, setShieldStats] = useState({ blocked: 0, upgraded: 0, byTab: {} });
+  const [quickSwitchOpen, setQuickSwitchOpen] = useState(false);
+  const [quickQuery, setQuickQuery] = useState('');
+  const [quickIndex, setQuickIndex] = useState(0);
+
+  // Stable callback: var-is bar naya function pass karne se render-loop banta tha.
+  const handlePlayingStateChange = useCallback((brandId, isPlaying) => {
+    setPlayingBrands(prev => {
+      if (prev[brandId] === isPlaying) return prev;
+      return { ...prev, [brandId]: isPlaying };
+    });
+  }, []);
+
+  // Privacy settings + shield counters from main process.
+  useEffect(() => {
+    const api = window.electronAPI;
+    if (!api?.getPrivacySettings) return;
+    let alive = true;
+    api.getPrivacySettings().then(s => { if (alive) setPrivacySettings(s); }).catch(() => { });
+    const offChange = api.onPrivacySettingsChange?.(s => setPrivacySettings(s));
+    const offStats = api.onShieldStats?.(s => setShieldStats(s));
+    const poll = setInterval(() => {
+      api.getShieldStats?.().then(s => { if (alive) setShieldStats(s); }).catch(() => { });
+    }, 5000);
+    return () => {
+      alive = false;
+      clearInterval(poll);
+      if (typeof offChange === 'function') offChange();
+      if (typeof offStats === 'function') offStats();
+    };
+  }, []);
+
+  // Quick workspace switcher (Brave-style Ctrl+K palette).
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 'k') {
+        e.preventDefault();
+        setQuickSwitchOpen(v => !v);
+        setQuickQuery('');
+        setQuickIndex(0);
+      } else if (e.key === 'Escape') {
+        setQuickSwitchOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   // Stable render order for brand workspaces — prevents webview reload on sidebar drag-drop
   // This ref tracks brand IDs in the order they were first added/loaded, not the sidebar display order.
   const brandRenderOrder = useRef([]);
+
+  // P1: sirf visible workspace + ek warm neighbour zinda rakho.
+  // Logins/cookies `persist:<brandId>` me hain, unmount se session nahi jata.
+  const mountedBrandIds = useMemo(() => {
+    const order = brandRenderOrder.current.filter(id => brands.some(b => b.id === id));
+    const keep = new Set();
+    if (activeView === 'profile-split' && profileSplit.enabled) {
+      if (profileSplit.leftBrandId) keep.add(profileSplit.leftBrandId);
+      if (profileSplit.rightBrandId) keep.add(profileSplit.rightBrandId);
+      return keep;
+    }
+    const focus = activeBrandId || order[0];
+    if (!focus) return keep;
+    keep.add(focus);
+    if (activeView === 'workspace') {
+      const i = order.indexOf(focus);
+      const neighbour = i >= 0 ? (order[i + 1] || order[i - 1]) : null;
+      if (neighbour) keep.add(neighbour);
+    }
+    return keep;
+  }, [activeView, activeBrandId, profileSplit.enabled, profileSplit.leftBrandId, profileSplit.rightBrandId, brands]);
 
   // Auto-switch to target profile workspace when history link is opened
   useEffect(() => {
@@ -358,15 +440,14 @@ function App() {
           </Suspense>
         )}
 
-        {/* VIEW: COMMAND CENTER (Persistent to prevent reload) */}
-        <div
-          className={`absolute inset-0 w-full h-full bg-[var(--bg-app)] z-10 ${activeView === 'command-center' ? 'animate-pop-in' : ''}`}
-          style={{ display: activeView === 'command-center' ? 'block' : 'none' }}
-        >
-          <Suspense fallback={<ViewLoader />}>
-            <CommandCenter brands={brands} isActiveView={activeView === 'command-center'} />
-          </Suspense>
-        </div>
+        {/* VIEW: COMMAND CENTER — sirf tab khule par mount; chhupa rehne par webviews/AI bot band */}
+        {activeView === 'command-center' && (
+          <div className="absolute inset-0 w-full h-full bg-[var(--bg-app)] z-10 animate-pop-in">
+            <Suspense fallback={<ViewLoader />}>
+              <CommandCenter brands={brands} isActiveView={true} />
+            </Suspense>
+          </div>
+        )}
 
         {/* VIEW: DOWNLOADER */}
         {activeView === 'downloader' && (
@@ -380,7 +461,7 @@ function App() {
         {/* VIEW: BRAND WORKSPACES (Persistent — rendered in stable insertion order to prevent webview reloads) */}
         {brandRenderOrder.current.map(brandId => {
           const brand = brands.find(b => b.id === brandId);
-          if (!brand) return null;
+          if (!brand || !mountedBrandIds.has(brand.id)) return null;
           const isWorkspaceActive = activeView === 'workspace' && activeBrandId === brand.id;
           const isSplitActive = activeView === 'profile-split' && profileSplit.enabled;
           const isLeftSplit = isSplitActive && profileSplit.leftBrandId === brand.id;
@@ -407,7 +488,10 @@ function App() {
                   compactTabsOnlyIcons={isSplitActive}
                   onOpenSettings={() => { setActiveView('settings'); setActiveBrandId(null); }}
                   onOpenDownloads={() => { setActiveView('downloads'); setActiveBrandId(null); }}
-                  onPlayingStateChange={(isPlaying) => setPlayingBrands(p => ({ ...p, [brand.id]: isPlaying }))}
+                  onPlayingStateChange={handlePlayingStateChange}
+                  privacySettings={privacySettings}
+                  shieldStats={shieldStats}
+                  isWorkspaceActive={isWorkspaceActive || isLeftSplit || isRightSplit}
                   isSidebarExpanded={isSidebarExpanded}
                   setIsSidebarExpanded={setIsSidebarExpanded}
                 />
@@ -508,6 +592,53 @@ function App() {
           </div>
         )}
       </main>
+
+      {/* QUICK WORKSPACE SWITCHER — Ctrl+K */}
+      {quickSwitchOpen && (() => {
+        const q = quickQuery.trim().toLowerCase();
+        const results = brands.filter(b => !q || String(b.name || '').toLowerCase().includes(q) || String(b.handle || '').toLowerCase().includes(q));
+        const palette = ['#60a5fa', '#34d399', '#fbbf24', '#f472b6', '#a78bfa', '#22d3ee'];
+        const choose = (brandId) => {
+          if (!brandId) return;
+          setActiveBrandId(brandId);
+          setActiveView('workspace');
+          setQuickSwitchOpen(false);
+          setQuickQuery('');
+        };
+        const active = results[Math.min(quickIndex, Math.max(results.length - 1, 0))];
+        return (
+          <div style={{ position: 'fixed', inset: 0, zIndex: 100000, background: 'rgba(0,0,0,0.55)', display: 'flex', alignItems: 'flex-start', justifyContent: 'center', paddingTop: '12vh' }} onClick={() => setQuickSwitchOpen(false)}>
+            <div onClick={e => e.stopPropagation()} style={{ width: 460, maxWidth: '90vw', background: 'var(--bg-card)', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 12, boxShadow: '0 20px 60px rgba(0,0,0,0.7)', overflow: 'hidden', fontFamily: "'Outfit', sans-serif" }}>
+              <div style={{ padding: '12px 14px', borderBottom: '1px solid var(--border-subtle)' }}>
+                <input
+                  autoFocus
+                  value={quickQuery}
+                  placeholder="Jump to workspace…"
+                  onChange={e => { setQuickQuery(e.target.value); setQuickIndex(0); }}
+                  onKeyDown={e => {
+                    if (e.key === 'ArrowDown') { e.preventDefault(); setQuickIndex(i => Math.min(i + 1, results.length - 1)); }
+                    else if (e.key === 'ArrowUp') { e.preventDefault(); setQuickIndex(i => Math.max(i - 1, 0)); }
+                    else if (e.key === 'Enter') { e.preventDefault(); choose(active?.id); }
+                    else if (e.key === 'Escape') setQuickSwitchOpen(false);
+                  }}
+                  style={{ width: '100%', background: 'transparent', border: 'none', outline: 'none', color: 'var(--text-primary)', fontSize: 14 }}
+                />
+              </div>
+              <div style={{ maxHeight: 320, overflowY: 'auto', padding: 6 }}>
+                {results.length === 0 && <div style={{ padding: 20, textAlign: 'center', fontSize: 12, color: 'var(--text-tertiary)' }}>No matching workspace</div>}
+                {results.map((b, i) => (
+                  <div key={b.id} onClick={() => choose(b.id)} onMouseEnter={() => setQuickIndex(i)} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '9px 10px', borderRadius: 7, cursor: 'pointer', background: i === quickIndex ? 'var(--bg-active)' : 'transparent' }}>
+                    <span style={{ width: 9, height: 9, borderRadius: '50%', background: b.color || palette[i % palette.length], flexShrink: 0 }} />
+                    <span style={{ flex: 1, fontSize: 13, color: 'var(--text-primary)' }}>{b.name}</span>
+                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>@{String(b.name || '').toLowerCase().replace(/\s+/g, '')}</span>
+                  </div>
+                ))}
+              </div>
+              <div style={{ padding: '8px 14px', borderTop: '1px solid var(--border-subtle)', fontSize: 10, color: 'var(--text-tertiary)', letterSpacing: '.04em' }}>↑↓ navigate · Enter open · Esc close</div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

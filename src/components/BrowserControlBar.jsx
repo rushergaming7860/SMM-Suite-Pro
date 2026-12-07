@@ -63,6 +63,11 @@ const BrowserControlBar = ({
     isScanning,
     isGalleryTab,
 
+    // Shields (privacy panel)
+    shieldStats = null,
+    currentOrigin = '',
+    shieldWebContentsId = null,
+
     onToggleJournal,
     isJournalOpen,
 
@@ -74,6 +79,10 @@ const BrowserControlBar = ({
     const [inputUrl, setInputUrl] = useState(currentUrl);
     const [showHistory, setShowHistory] = useState(false);
     const [showMenu, setShowMenu] = useState(false);
+    const [showShields, setShowShields] = useState(false);
+    const [globalShields, setGlobalShields] = useState(true);
+    const [siteTrackers, setSiteTrackers] = useState(true);
+    const [siteHttps, setSiteHttps] = useState(true);
     const [urlCopied, setUrlCopied] = useState(false);
     const [showVolumePopover, setShowVolumePopover] = useState(false);
     const [brandHistory, setBrandHistory] = useState([]);
@@ -229,6 +238,19 @@ const BrowserControlBar = ({
         }
     }
 
+    const tabShield = shieldStats?.byTab?.[shieldWebContentsId] || { blocked: 0, upgraded: 0 };
+    const blockedForTab = Number(tabShield.blocked || 0);
+
+    useEffect(() => {
+        if (!showShields || !window.electronAPI?.getPrivacySettings) return;
+        window.electronAPI.getPrivacySettings().then(s => {
+            setGlobalShields(s?.shields?.enabled !== false);
+            const rule = s?.shieldSiteRules?.[currentOrigin] || {};
+            setSiteTrackers(rule.trackers !== false);
+            setSiteHttps(rule.https !== false);
+        }).catch(() => { });
+    }, [showShields, currentOrigin]);
+
     const icBtn = (onClick, title, children, extraStyle = {}, disabled = false) => (
         <div
             onClick={disabled ? undefined : onClick}
@@ -339,6 +361,54 @@ const BrowserControlBar = ({
                 {icBtn(onGoBack, "Back", <ChevronLeft size={13} />, {}, !canGoBack)}
                 {icBtn(onGoForward, "Forward", <ChevronRight size={13} />, {}, !canGoForward)}
                 {icBtn(onReload, "Reload", isLoading ? <Loader2 size={13} style={{ animation: 'spin .9s linear infinite' }} /> : <RotateCw size={13} />)}
+                <div style={{ position: 'relative' }}>
+                    {icBtn(() => setShowShields(v => !v), "Shields", <ShieldCheck size={13} />, { color: blockedForTab > 0 ? 'var(--brand-primary, #60a5fa)' : undefined })}
+                    {blockedForTab > 0 && (
+                        <span style={{ position: 'absolute', top: -2, right: -4, minWidth: 14, height: 14, padding: '0 3px', borderRadius: 7, background: 'var(--brand-primary, #60a5fa)', color: '#fff', fontSize: 8, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', pointerEvents: 'none' }}>
+                            {blockedForTab > 9 ? '9+' : blockedForTab}
+                        </span>
+                    )}
+                    {showShields && (
+                        <>
+                            <div style={{ position: 'fixed', inset: 0, zIndex: 40 }} onClick={() => setShowShields(false)} />
+                            <div style={{ position: 'absolute', top: 'calc(100% + 6px)', left: 0, zIndex: 100, width: 296, background: 'var(--bg-elev-2)', border: '1px solid rgba(255,255,255,0.09)', borderRadius: 8, padding: 12, boxShadow: '0 12px 32px rgba(0,0,0,.6)', fontSize: 12, color: 'var(--text-secondary)' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                                    <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: '.12em', textTransform: 'uppercase', color: 'var(--text-tertiary)' }}>Shields</span>
+                                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 11 }}>
+                                        <input type="checkbox" checked={globalShields} onChange={async (e) => {
+                                            const v = e.target.checked;
+                                            setGlobalShields(v);
+                                            try { await window.electronAPI?.setPrivacySettings?.({ shields: { enabled: v } }); } catch (_) { }
+                                        }} /> On
+                                    </label>
+                                </div>
+                                <div style={{ padding: '8px 10px', borderRadius: 6, background: 'var(--bg-surface-hover)', marginBottom: 10, lineHeight: 1.7 }}>
+                                    🚫 Trackers blocked (tab): <b style={{ color: 'var(--text-primary)' }}>{blockedForTab}</b><br />
+                                    🔒 HTTPS upgrades (tab): <b style={{ color: 'var(--text-primary)' }}>{Number(tabShield.upgraded || 0)}</b><br />
+                                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>All-time: {shieldStats?.blocked || 0} blocked · {shieldStats?.upgraded || 0} upgraded</span>
+                                </div>
+                                <div style={{ fontSize: 10, color: 'var(--text-tertiary)', marginBottom: 6, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={currentOrigin}>{currentOrigin || 'No site loaded'}</div>
+                                <label style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 2px', cursor: 'pointer' }}>
+                                    <input type="checkbox" checked={siteTrackers} disabled={!globalShields || !currentOrigin} onChange={async (e) => {
+                                        const v = e.target.checked;
+                                        setSiteTrackers(v);
+                                        try { await window.electronAPI?.setSiteShieldRule?.({ origin: currentOrigin, rule: { trackers: v } }); } catch (_) { }
+                                    }} /> Block trackers on this site
+                                </label>
+                                <label style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 2px', cursor: 'pointer' }}>
+                                    <input type="checkbox" checked={siteHttps} disabled={!currentOrigin} onChange={async (e) => {
+                                        const v = e.target.checked;
+                                        setSiteHttps(v);
+                                        try { await window.electronAPI?.setSiteShieldRule?.({ origin: currentOrigin, rule: { https: v } }); } catch (_) { }
+                                    }} /> Upgrade this site to HTTPS
+                                </label>
+                                <div style={{ borderTop: '1px solid rgba(255,255,255,0.06)', marginTop: 8, paddingTop: 8, fontSize: 10, color: 'var(--text-tertiary)' }}>
+                                    More options: Settings → Security
+                                </div>
+                            </div>
+                        </>
+                    )}
+                </div>
             </div>
 
             {/* Centered URL Container */}

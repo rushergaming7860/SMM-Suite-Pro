@@ -85,7 +85,7 @@ const Gallery = ({ brand, onSelectionChange }) => {
 
         if (window.electronAPI?.openFileDialog) {
             try {
-                const path = await window.electronAPI.openFileDialog();
+                const path = await window.electronAPI.openFileDialog({ brandId: brand?.id, brandName: brand?.name });
                 console.log("File Dialog Result:", path);
                 if (path) {
                     setImportCandidate(path);

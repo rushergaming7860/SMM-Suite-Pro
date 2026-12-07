@@ -5,7 +5,11 @@ import NotesEditor from './NotesEditor';
 import { Facebook, Instagram, Youtube, Layers, Plus, Minus, Globe, X, Download, Loader2, Volume2, VolumeX, Trash2, Save, ExternalLink, RefreshCw, Pencil, Copy, Check, MoreVertical, ArrowRight, ArrowLeft, ArrowUp, ArrowDown, ChevronDown } from 'lucide-react';
 import { logActivity } from '../utils/activityLog';
 
-const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings, onOpenDownloads, onPlayingStateChange, isSidebarExpanded, setIsSidebarExpanded, compactTabsOnlyIcons = false }) => {
+// Real Android phone User-Agent used only in "Mobile Mode". Version kept in step
+// with Electron's Chromium major (148) so it doesn't look like an ancient build.
+const MOBILE_USER_AGENT = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36';
+
+const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings, onOpenDownloads, onPlayingStateChange, isSidebarExpanded, setIsSidebarExpanded, compactTabsOnlyIcons = false, isWorkspaceActive = true, privacySettings = null, shieldStats = null }) => {
   // 1. States (ALL at the top to avoid ReferenceErrors)
   const [recentDownloads, setRecentDownloads] = useState([]);
   const [activeDownload, setActiveDownload] = useState(null);
@@ -260,6 +264,13 @@ const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings
   // Track URL and Loading state for EACH tab ID
   // Seed from restored tabs so restart opens exact last URL (e.g. studio.youtube.com).
   const [permissionRequests, setPermissionRequests] = useState({});
+  // Memory Saver: pinned tabs never sleep; discarded tabs are freed and reload on activation.
+  const [pinnedTabs, setPinnedTabs] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(`smm-pinned-tabs-${brand.id}`) || '[]'); } catch (_) { return []; }
+  });
+  const [discardedTabs, setDiscardedTabs] = useState({});
+  const discardedRef = useRef({});
+  discardedRef.current = discardedTabs;
   const [tabStates, setTabStates] = useState(() => {
     const seeded = {};
     (tabs || []).forEach((t) => {
@@ -292,6 +303,54 @@ const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings
   const activeTabRef = useRef(activeTab);
   const tabsRef = useRef(tabs);
   const tabSwitchIntentRef = useRef(0);
+
+  // Latest mobile-mode map, readable from webview event handlers (which are
+  // attached once and would otherwise close over a stale state value).
+  const mobileModesRef = useRef(mobileModes);
+  mobileModesRef.current = mobileModes;
+
+  // Apply / clear phone emulation for a webview guest.
+  // The mobile UA comes from the <webview useragent> attribute; the main process
+  // adds touch + a matching UA override (Client Hints) so sites serve their true
+  // mobile layout. Device metrics are left alone on purpose so Ctrl + mouse-wheel
+  // zoom keeps working.
+  const applyMobileEmulation = (wv, enabled) => {
+    try {
+      if (!wv || !window.electronAPI?.setMobileEmulation) return;
+      const id = typeof wv.getWebContentsId === 'function' ? wv.getWebContentsId() : null;
+      if (!id) return;
+      window.electronAPI.setMobileEmulation({ webContentsId: id, enabled: !!enabled });
+    } catch (_) { }
+  };
+
+  // Keep phone emulation in sync when the window/frame is resized.
+  useEffect(() => {
+    const onResize = () => {
+      Object.entries(webviewRefs.current || {}).forEach(([tabId, wv]) => {
+        if (mobileModesRef.current[tabId]) applyMobileEmulation(wv, true);
+      });
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Latest visibility/active info for throttling decisions inside webview listeners.
+  // Declared after playingTabs so there is no temporal-dead-zone access on first render.
+  const throttlingStateRef = useRef({ isWorkspaceActive, activeTab, isSplitView, splitViewTabs, playingTabs });
+  throttlingStateRef.current = { isWorkspaceActive, activeTab, isSplitView, splitViewTabs, playingTabs };
+  const shouldThrottleTab = (tabId) => {
+    const s = throttlingStateRef.current;
+    if (!s.isWorkspaceActive || s.playingTabs?.[tabId]) return false;
+    return (s.isSplitView ? s.splitViewTabs : [s.activeTab]).includes(tabId);
+  };
+
+  // Snapshot used by the Memory Saver interval (keeps the timer stable across renders).
+  const memoryStateRef = useRef({});
+  memoryStateRef.current = {
+    activeTab, isSplitView, splitViewTabs, playingTabs, pinnedTabs, tabStates, tabs,
+    lastActiveAt: lastActiveAtRef.current
+  };
 
   useEffect(() => {
     activeTabRef.current = activeTab;
@@ -338,8 +397,21 @@ const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings
 
   useEffect(() => {
     const isPlaying = Object.values(playingTabs).some(p => p);
-    if (onPlayingStateChange) onPlayingStateChange(isPlaying);
+    if (onPlayingStateChange) onPlayingStateChange(brand.id, isPlaying);
   }, [playingTabs, onPlayingStateChange]);
+
+  // Electron webviews stay "visible" even when the host hides them with display:none,
+  // so apply throttling explicitly. Active/audio tabs keep full speed.
+  useEffect(() => {
+    const api = window.electronAPI;
+    if (!api?.setWebviewBackgroundThrottling) return;
+    Object.entries(webviewRefs.current).forEach(([tabId, wv]) => {
+      try {
+        const id = typeof wv?.getWebContentsId === 'function' ? wv.getWebContentsId() : null;
+        if (id) api.setWebviewBackgroundThrottling({ webContentsId: id, allowed: shouldThrottleTab(tabId) });
+      } catch (_) { }
+    });
+  }, [isWorkspaceActive, activeTab, isSplitView, splitViewTabs, playingTabs, tabs.length]);
 
   // 2. Effects
   useEffect(() => {
@@ -933,6 +1005,63 @@ const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings
 
   const getSrcCacheKey = (tabId, isMobile) => `${tabId}::${isMobile ? 'mobile' : 'desktop'}`;
 
+  // A discarded tab is reloaded from its saved URL when it becomes active again.
+  const restoreDiscardedTab = (tabId) => {
+    const url = discardedRef.current[tabId];
+    if (!url) return;
+    try {
+      const wv = webviewRefs.current[tabId];
+      const id = typeof wv?.getWebContentsId === 'function' ? wv.getWebContentsId() : null;
+      if (id && window.electronAPI?.setWebviewBackgroundThrottling) {
+        window.electronAPI.setWebviewBackgroundThrottling({ webContentsId: id, allowed: false });
+      }
+    } catch (_) { }
+    mountedWebviewSrcRef.current[getSrcCacheKey(tabId, Boolean(mobileModes[tabId]))] = url;
+    setDiscardedTabs(prev => { const next = { ...prev }; delete next[tabId]; return next; });
+    setWebviewEpochs(prev => ({ ...prev, [tabId]: (prev[tabId] || 0) + 1 }));
+  };
+
+  useEffect(() => {
+    try { localStorage.setItem(`smm-pinned-tabs-${brand.id}`, JSON.stringify(pinnedTabs)); } catch (_) { }
+  }, [pinnedTabs, brand.id]);
+
+  useEffect(() => {
+    const visibleIds = activeTab === 'splitview' ? (splitViewTabs || []) : (activeTab ? [activeTab] : []);
+    visibleIds.forEach(id => { if (discardedRef.current[id]) restoreDiscardedTab(id); });
+  }, [activeTab, splitViewTabs]);
+
+  // Brave-style Memory Saver: throttle idle tabs, then free them after a longer idle period.
+  useEffect(() => {
+    const cfg = privacySettings?.memorySaver || {};
+    if (cfg.enabled === false) return;
+    const sleepAfter = Number(cfg.sleepAfterMs) || 600000;
+    const discardAfter = Number(cfg.discardAfterMs) || 1800000;
+    const tick = () => {
+      const s = memoryStateRef.current;
+      const now = Date.now();
+      const visibleIds = s.isSplitView ? (s.splitViewTabs || []) : (s.activeTab ? [s.activeTab] : []);
+      s.tabs.forEach(t => {
+        const id = t.id;
+        if (visibleIds.includes(id) || (s.pinnedTabs || []).includes(id) || s.playingTabs?.[id]) return;
+        const last = s.lastActiveAt[id] || 0;
+        if (!last || now - last < sleepAfter) return;
+        const wv = webviewRefs.current[id];
+        const wcId = typeof wv?.getWebContentsId === 'function' ? wv.getWebContentsId() : null;
+        if (wcId && window.electronAPI?.setWebviewBackgroundThrottling) {
+          try { window.electronAPI.setWebviewBackgroundThrottling({ webContentsId: wcId, allowed: true }); } catch (_) { }
+        }
+        if (now - last >= discardAfter && !discardedRef.current[id]) {
+          const url = s.tabStates[id]?.url || t.url || '';
+          if (!url || url === 'about:blank') return;
+          setDiscardedTabs(prev => ({ ...prev, [id]: url }));
+          setWebviewEpochs(prev => ({ ...prev, [id]: (prev[id] || 0) + 1 }));
+        }
+      });
+    };
+    const timer = setInterval(tick, 20000);
+    return () => clearInterval(timer);
+  }, [privacySettings?.memorySaver?.enabled, privacySettings?.memorySaver?.sleepAfterMs, privacySettings?.memorySaver?.discardAfterMs]);
+
   const handleToggleMobile = () => {
     const tabId = activeTab;
     const isCurrentlyMobile = mobileModes[tabId];
@@ -1428,11 +1557,32 @@ const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings
         crashReloadStateRef.current[tabId] = { count: 0, lastAt: 0, timer: null };
       }
       try {
+        // New/reloaded webview: apply the current visibility decision immediately.
+        try {
+          const id = typeof wv.getWebContentsId === 'function' ? wv.getWebContentsId() : null;
+          if (id && window.electronAPI?.setWebviewBackgroundThrottling) {
+            window.electronAPI.setWebviewBackgroundThrottling({ webContentsId: id, allowed: shouldThrottleTab(tabId) });
+          }
+        } catch (_) { }
+
         // Apply persisted per-tab zoom (or split zoom when split view is active)
         if (isSplitView && splitViewTabs.includes(tabId)) {
           wv.setZoomFactor(splitZoom[tabId] || 0.65);
         } else {
           wv.setZoomFactor(Number(tabZoomLevels[tabId] ?? 1));
+        }
+
+        // Phone mode: emulate a real mobile viewport so the site renders its
+        // mobile UI instead of a shrunk desktop layout.
+        applyMobileEmulation(wv, Boolean(mobileModesRef.current[tabId]));
+
+        // Phone mode: hide scrollbar for a clean phone look (scroll still works).
+        if (mobileModesRef.current[tabId]) {
+          try {
+            const hideScrollbarCss = `::-webkit-scrollbar{width:0 !important;height:0 !important;display:none !important} html,body{scrollbar-width:none !important;-ms-overflow-style:none !important}`;
+            const p = wv.insertCSS(hideScrollbarCss);
+            if (p && typeof p.catch === 'function') p.catch(() => { });
+          } catch (_) { }
         }
 
         // Update navigation state when DOM is ready
@@ -1954,6 +2104,18 @@ const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings
     if (!contextMenu) return;
     const { tabId, index } = contextMenu;
 
+    if (String(action).startsWith('send:')) {
+      const targetBrandId = String(action).slice(5);
+      const url = tabStates[tabId]?.url || '';
+      if (targetBrandId && /^https?:\/\//i.test(url) && window.electronAPI?.openUrlInProfile) {
+        Promise.resolve(window.electronAPI.openUrlInProfile(url, targetBrandId)).then((res) => {
+          if (res?.success) handleCloseTab({ stopPropagation: () => { } }, tabId);
+        }).catch(() => { });
+      }
+      setContextMenu(null);
+      return;
+    }
+
     switch (action) {
       case 'new-right': {
         const newId = `tab-${Date.now()}`;
@@ -1987,6 +2149,35 @@ const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings
       case 'mute':
         handleTabMuteToggle({ stopPropagation: () => { } }, tabId);
         break;
+      case 'pin': {
+        const wasPinned = pinnedTabs.includes(tabId);
+        setPinnedTabs(prev => wasPinned ? prev.filter(x => x !== tabId) : [...prev, tabId]);
+        if (!wasPinned) {
+          setTabs(prev => {
+            const item = prev.find(t => t.id === tabId);
+            return item ? [item, ...prev.filter(t => t.id !== tabId)] : prev;
+          });
+        }
+        break;
+      }
+      case 'sleep-now': {
+        const wv = webviewRefs.current[tabId];
+        const id = typeof wv?.getWebContentsId === 'function' ? wv.getWebContentsId() : null;
+        if (id && window.electronAPI?.setWebviewBackgroundThrottling) {
+          try { window.electronAPI.setWebviewBackgroundThrottling({ webContentsId: id, allowed: true }); } catch (_) { }
+        }
+        lastActiveAtRef.current[tabId] = Date.now() - (Number(privacySettings?.memorySaver?.sleepAfterMs) || 600000) - 1000;
+        break;
+      }
+      case 'discard-now': {
+        const url = tabStates[tabId]?.url || '';
+        if (url && url !== 'about:blank') {
+          setDiscardedTabs(prev => ({ ...prev, [tabId]: url }));
+          setWebviewEpochs(prev => ({ ...prev, [tabId]: (prev[tabId] || 0) + 1 }));
+          lastActiveAtRef.current[tabId] = Date.now() - (Number(privacySettings?.memorySaver?.discardAfterMs) || 1800000) - 1000;
+        }
+        break;
+      }
       case 'close':
         handleCloseTab({ stopPropagation: () => { } }, tabId);
         break;
@@ -2090,7 +2281,8 @@ const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings
                       )}
                     </div>
                     {!compactTabsOnlyIcons && <span className="smm-tab-text" style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', pointerEvents: 'none', display: 'block' }}>{tab.label}</span>}
-  
+                    {pinnedTabs.includes(tab.id) && <span title="Pinned — never sleeps" style={{ fontSize: 9, flexShrink: 0, marginLeft: 2 }}>📌</span>}
+   
                     {isPlaying && (
                       <span
                         onClick={(e) => handleTabMuteToggle(e, tab.id)}
@@ -2282,6 +2474,9 @@ const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings
               </div>
             }
             currentUrl={tabStates[activeTab]?.url || ''}
+            shieldStats={shieldStats}
+            shieldWebContentsId={(() => { try { return webviewRefs.current[activeTab]?.getWebContentsId?.() || null; } catch (_) { return null; } })()}
+            currentOrigin={(() => { try { return new URL(tabStates[activeTab]?.url || '').origin; } catch (_) { return ''; } })()}
             onOpenDownloader={(url) => {
               const targetUrl = url || tabStates[activeTab]?.url || '';
               setDownloaderInitialUrl(targetUrl);
@@ -2412,7 +2607,8 @@ const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings
             if (!tab) return null;
             const liveTabUrl = tabStates[tab.id]?.url || tab.url || '';
             const isMobileMode = Boolean(mobileModes[tab.id]);
-            const stableWebviewSrc = getStableWebviewSrc(tab.id, isMobileMode, liveTabUrl || tab.url || 'about:blank');
+            const isDiscarded = Boolean(discardedTabs[tab.id]);
+            const stableWebviewSrc = isDiscarded ? 'about:blank' : getStableWebviewSrc(tab.id, isMobileMode, liveTabUrl || tab.url || 'about:blank');
 
             const isSplitActive = activeTab === 'splitview';
             const isVisibleInSplit = isSplitActive && splitViewTabs.includes(tab.id);
@@ -2423,7 +2619,7 @@ const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings
             const lastSeen = lastActiveAtRef.current[tab.id] || 0;
             const recentlyActive = (now - lastSeen) < HIDDEN_TAB_KEEPALIVE_MS;
             const isPlayingMedia = Boolean(playingTabs[tab.id]);
-            const shouldMountWebview = !isTurboPerf || isVisible || recentlyActive || isPlayingMedia;
+            const shouldMountWebview = !isDiscarded && (!isTurboPerf || isVisible || recentlyActive || isPlayingMedia);
 
             const splitIdx = splitViewTabs.indexOf(tab.id);
             let posStyle = {};
@@ -2624,8 +2820,17 @@ const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings
                       onClose={() => handleCloseTab({ stopPropagation: () => { } }, tab.id)}
                     />
                   ) : (!shouldMountWebview && liveTabUrl && liveTabUrl !== 'about:blank') ? (
-                    <div className="w-full h-full flex items-center justify-center bg-[var(--bg-app)] text-[var(--text-tertiary)] text-xs font-mono tracking-wide">
-                      Sleeping tab for performance
+                    <div
+                      className="w-full h-full flex items-center justify-center bg-[var(--bg-app)] text-[var(--text-tertiary)] text-xs font-mono tracking-wide"
+                      style={{ cursor: isDiscarded ? 'pointer' : 'default' }}
+                      title={isDiscarded ? 'Click to reload this tab' : 'Tab is sleeping'}
+                      onClick={() => {
+                        if (!isDiscarded) return;
+                        if (activeTab !== tab.id) setActiveTab(tab.id);
+                        restoreDiscardedTab(tab.id);
+                      }}
+                    >
+                      {isDiscarded ? 'Tab freed from memory — click to reload' : 'Sleeping tab for performance'}
                     </div>
                   ) : !isPreloadReady ? (
                     <div className="w-full h-full flex items-center justify-center bg-[var(--bg-app)] text-[var(--text-tertiary)] text-xs font-mono tracking-wide">
@@ -2676,12 +2881,13 @@ const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings
                             ref={(el) => setupWebview(el, tab.id)}
                             src={stableWebviewSrc}
                             partition={`persist:${brand.id}`}
+                            useragent={MOBILE_USER_AGENT}
                             preload={preloadScript}
                             style={{ flex: 1, position: 'relative', width: '100%', height: '100%', background: 'white' }}
                             allowpopups="true"
                             plugins="true"
                             disablehtmlfullscreen="false"
-                            webpreferences="backgroundThrottling=no, contextIsolation=yes, nodeIntegration=no"
+                            webpreferences="backgroundThrottling=yes, contextIsolation=yes, nodeIntegration=no"
                           />
                               {permissionRequests[tab.id] && permissionRequests[tab.id].length > 0 && (
                         <div className="absolute top-2 left-4 z-50 shadow-2xl">
@@ -2751,7 +2957,7 @@ const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings
                       allowpopups="true"
                       plugins="true"
                       disablehtmlfullscreen="false"
-                      webpreferences="backgroundThrottling=no, contextIsolation=yes, nodeIntegration=no"
+                      webpreferences="backgroundThrottling=yes, contextIsolation=yes, nodeIntegration=no"
                     />
                       {permissionRequests[tab.id] && permissionRequests[tab.id].length > 0 && (
                         <div className="absolute top-2 left-4 z-50 shadow-2xl">
@@ -3218,6 +3424,22 @@ const BrandWorkspace = ({ brand, allBrands = [], openLinkRequest, onOpenSettings
             <div className="ctx-btn" onClick={(e) => handleContextMenuOption('reload', e)}><span>🔄</span> <span style={{ flex: 1 }}>Reload</span><span style={{ opacity: 0.5, fontSize: 10 }}>Ctrl+R</span></div>
             <div className="ctx-btn" onClick={(e) => handleContextMenuOption('duplicate', e)}><span>📑</span> <span>Duplicate</span></div>
             <div className="ctx-btn" onClick={(e) => handleContextMenuOption('mute', e)}><span>{mutedStates[contextMenu.tabId] ? '🔊' : '🔇'}</span> <span>{mutedStates[contextMenu.tabId] ? 'Unmute tab' : 'Mute tab'}</span></div>
+            <div className="ctx-btn" onClick={(e) => handleContextMenuOption('pin', e)}><span>📌</span> <span>{pinnedTabs.includes(contextMenu.tabId) ? 'Unpin tab' : 'Pin (never sleep)'}</span></div>
+            <div className="ctx-btn" onClick={(e) => handleContextMenuOption('sleep-now', e)}><span>😴</span> <span>Sleep tab now</span></div>
+            <div className="ctx-btn" onClick={(e) => handleContextMenuOption('discard-now', e)}><span>🧹</span> <span>Free memory now</span></div>
+
+            {(allBrands || []).filter(b => b.id !== brand.id).length > 0 && (
+              <>
+                <div style={{ height: 1, background: 'rgba(255,255,255,0.06)', margin: '4px 0' }} />
+                <div style={{ padding: '5px 14px 3px', fontSize: 9, letterSpacing: '.12em', textTransform: 'uppercase', color: '#888' }}>Send tab to workspace</div>
+                {(allBrands || []).filter(b => b.id !== brand.id).map(b => (
+                  <div key={b.id} className="ctx-btn" onClick={(e) => handleContextMenuOption('send:' + b.id, e)}>
+                    <span style={{ width: 8, height: 8, borderRadius: '50%', background: b.color || '#60a5fa' }} />
+                    <span>{b.name}</span>
+                  </div>
+                ))}
+              </>
+            )}
 
             <div style={{ height: 1, background: 'rgba(255,255,255,0.06)', margin: '4px 0' }} />
 

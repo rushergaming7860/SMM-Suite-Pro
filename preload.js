@@ -19,10 +19,40 @@ contextBridge.exposeInMainWorld('electronAPI', {
     deleteDownloadHistory: (itemIds) => ipcRenderer.invoke('delete-download-history', itemIds),
     setProxy: (data) => ipcRenderer.invoke('set-proxy', data),
     autoAssignProxy: (brandId) => ipcRenderer.invoke('auto-assign-proxy', brandId),
+    getPerformanceConfig: () => ipcRenderer.invoke('get-performance-config'),
+    setPerformanceConfig: (patch) => ipcRenderer.invoke('set-performance-config', patch),
+    restartApp: () => ipcRenderer.invoke('restart-app'),
     addUrlHistory: (entry) => ipcRenderer.invoke('add-url-history', entry),
     getUrlHistory: (filter) => ipcRenderer.invoke('get-url-history', filter),
     deleteUrlHistory: (itemIds) => ipcRenderer.invoke('delete-url-history', itemIds),
     getWebviewPreloadURL: () => ipcRenderer.invoke('get-webview-preload-url'),
+    setWebviewBackgroundThrottling: (data) => ipcRenderer.invoke('set-webview-background-throttling', data),
+    setMobileEmulation: (data) => ipcRenderer.invoke('set-mobile-emulation', data),
+
+    // Privacy / Shields / Memory Saver / Updates
+    getPrivacySettings: () => ipcRenderer.invoke('get-privacy-settings'),
+    setPrivacySettings: (patch) => ipcRenderer.invoke('set-privacy-settings', patch),
+    getShieldStats: () => ipcRenderer.invoke('get-shield-stats'),
+    setSiteShieldRule: (data) => ipcRenderer.invoke('set-site-shield-rule', data),
+    getSitePermissions: () => ipcRenderer.invoke('get-site-permissions'),
+    setSitePermission: (data) => ipcRenderer.invoke('set-site-permission', data),
+    checkForUpdates: () => ipcRenderer.invoke('check-for-updates'),
+    quitAndInstall: () => ipcRenderer.invoke('quit-and-install'),
+    onPrivacySettingsChange: (callback) => {
+        const handler = (_event, data) => callback(data);
+        ipcRenderer.on('privacy-settings-changed', handler);
+        return () => ipcRenderer.removeListener('privacy-settings-changed', handler);
+    },
+    onShieldStats: (callback) => {
+        const handler = (_event, data) => callback(data);
+        ipcRenderer.on('shield-stats', handler);
+        return () => ipcRenderer.removeListener('shield-stats', handler);
+    },
+    onUpdateStatus: (callback) => {
+        const handler = (_event, data) => callback(data);
+        ipcRenderer.on('update-status', handler);
+        return () => ipcRenderer.removeListener('update-status', handler);
+    },
     openUrlInProfile: (url, brandId) => ipcRenderer.invoke('open-url-in-profile', { url, brandId }),
     savePasswordEntry: (entry) => ipcRenderer.invoke('save-password-entry', entry),
     getPasswordEntries: (filter) => ipcRenderer.invoke('get-password-entries', filter),
@@ -84,7 +114,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     startProcessedDownload: (data) => ipcRenderer.invoke('start-processed-download', data),
 
     // Smart Import
-    openFileDialog: () => ipcRenderer.invoke('open-file-dialog'),
+    openFileDialog: (opts) => ipcRenderer.invoke('open-file-dialog', opts || {}),
     importMedia: (data) => ipcRenderer.invoke('import-media', data),
 
     // Blast Upload

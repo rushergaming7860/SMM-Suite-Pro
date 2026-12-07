@@ -81,15 +81,6 @@ const Downloads = ({ onOpenHistoryUrlInProfile }) => {
   const [downloads, setDownloads] = useState([]);
   const [selected, setSelected] = useState([]);
   const [playingVideo, setPlayingVideo] = useState(null);
-  const [perfMode, setPerfMode] = useState(() => {
-    try {
-      const m = localStorage.getItem('smm_perf_mode');
-      return m === 'balanced' ? 'balanced' : 'turbo';
-    } catch {
-      return 'turbo';
-    }
-  });
-
   const [brands, setBrands] = useState([]);
   const [historyBrandFilter, setHistoryBrandFilter] = useState('all');
   const [historyTimeFilter, setHistoryTimeFilter] = useState('today');
@@ -111,6 +102,10 @@ const Downloads = ({ onOpenHistoryUrlInProfile }) => {
       size: item.fileSize || '-',
       status: item.status || 'pending',
       progress: item.progress || 0,
+      error: item.error || '',
+      url: item.url || '',
+      downloadType: item.downloadType || 'video',
+      downloadFormat: item.downloadFormat || 'best',
       path: item.path,
       filePath: item.filePath,
     }));
@@ -151,8 +146,31 @@ const Downloads = ({ onOpenHistoryUrlInProfile }) => {
     loadBrands();
     loadUrlHistory('all');
     loadPasswords('all');
-    const interval = setInterval(loadDownloads, 2200);
-    return () => clearInterval(interval);
+  }, []);
+
+  // 2.2s polling ki jagah main se aane wale download events. Progress storm ko
+  // 800ms tak throttle kiya hai taaki list dobara-dobara na parse ho.
+  useEffect(() => {
+    const api = window.electronAPI;
+    if (!api) return;
+    let refreshTimer = null;
+    const scheduleRefresh = () => {
+      if (refreshTimer) return;
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        loadDownloads();
+      }, 800);
+    };
+    const cleanups = [
+      api.onDownloadStart?.(scheduleRefresh),
+      api.onDownloadProgress?.(scheduleRefresh),
+      api.onDownloadComplete?.(scheduleRefresh),
+      api.onDownloadError?.(scheduleRefresh),
+    ].filter(Boolean);
+    return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      cleanups.forEach(fn => { try { fn(); } catch (_) { } });
+    };
   }, []);
 
   useEffect(() => { loadUrlHistory(historyBrandFilter); }, [historyBrandFilter]);
@@ -165,6 +183,25 @@ const Downloads = ({ onOpenHistoryUrlInProfile }) => {
     await window.electronAPI?.deleteDownloadHistory?.(selected);
     setSelected([]);
     loadDownloads();
+  };
+
+  const retryDownload = async (item) => {
+    if (!item.url || !window.electronAPI?.downloadMedia) return;
+    try {
+      const res = await window.electronAPI.downloadMedia({
+        url: item.url,
+        brandId: item.brandId || null,
+        brandName: item.brand || 'General',
+        type: item.downloadType || 'video',
+        format: item.downloadFormat || 'best',
+      });
+      if (res && res.success === false) return;
+      // Purani failed entry hata do taaki list me duplicate na rahe.
+      await window.electronAPI?.deleteDownloadHistory?.([item.id]);
+      setTimeout(loadDownloads, 400);
+    } catch (e) {
+      console.error('Retry failed:', e);
+    }
   };
 
   const isInHistoryRange = (dateLike, range) => {
@@ -234,15 +271,6 @@ const Downloads = ({ onOpenHistoryUrlInProfile }) => {
     loadPasswords(passwordBrandFilter);
   };
 
-  const handlePerfModeChange = (nextMode) => {
-    const mode = nextMode === 'balanced' ? 'balanced' : 'turbo';
-    setPerfMode(mode);
-    try {
-      localStorage.setItem('smm_perf_mode', mode);
-      window.dispatchEvent(new Event('smm-perf-mode-changed'));
-    } catch (_) { }
-  };
-
   return (
     <>
       <style>{DL_CSS}</style>
@@ -261,30 +289,10 @@ const Downloads = ({ onOpenHistoryUrlInProfile }) => {
           <button className={`tab ${activeTab === 'passwords' ? 'active' : ''}`} onClick={() => setActiveTab('passwords')}><I n="lock" s={12} /> Passwords</button>
         </div>
 
-        <div className="card" style={{ marginBottom: 12 }}>
-          <div className="card-h">
-            <div className="card-t"><I n="settings" s={13} /> Performance Mode</div>
-            <div className="row" style={{ gap: 10 }}>
-              <select
-                className="sel"
-                style={{ width: 170 }}
-                value={perfMode}
-                onChange={(e) => handlePerfModeChange(e.target.value)}
-              >
-                <option value="turbo">Turbo (Fastest)</option>
-                <option value="balanced">Balanced (Stable)</option>
-              </select>
-              <span className="dim mono" style={{ fontSize: 10 }}>
-                {perfMode === 'turbo' ? 'Hidden tabs sleep quickly' : 'Keeps more tabs warm'}
-              </span>
-            </div>
-          </div>
-        </div>
-
         {activeTab === 'downloads' && (
           <div className="card">
             <div className="card-h">
-              <div className="card-t">Downloads</div>
+              <div className="card-t">Download Queue</div>
               <div className="dim" style={{ fontSize: 11 }}>{downloads.length} items</div>
             </div>
             <table className="tbl">
@@ -302,6 +310,7 @@ const Downloads = ({ onOpenHistoryUrlInProfile }) => {
                 {downloads.map((d) => {
                   const resolvedBrand = brands.find(b => b.id === d.brandId)?.name || d.brand;
                   const isActive = String(d.status).toLowerCase().includes('downloading') || String(d.status).toLowerCase().includes('active');
+                  const isFailed = String(d.status).toLowerCase().includes('fail') || String(d.status).toLowerCase().includes('error');
                   const progressText = isActive && (!Number(d.progress) || Number(d.progress) <= 0) ? 'Downloading...' : `${Math.round(Number(d.progress) || 0)}%`;
                   return (
                   <tr key={d.id}>
@@ -314,10 +323,20 @@ const Downloads = ({ onOpenHistoryUrlInProfile }) => {
                     </td>
                     <td><div style={{ display: 'flex', flexDirection: 'column' }}><span>{resolvedBrand}</span><span className="dim mono" style={{ fontSize: 10 }}>{d.platform}</span></div></td>
                     <td className="mono dim">{d.size}</td>
-                    <td>{statusBadge(d.status)}</td>
+                    <td>
+                      {statusBadge(d.status)}
+                      {isFailed && d.error && (
+                        <div className="dim" title={d.error} style={{ fontSize: 10, marginTop: 4, maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {d.error}
+                        </div>
+                      )}
+                    </td>
                     <td>
                       <div className="row">
                         <button className="btn" onClick={() => d.path && window.electronAPI?.openPath?.(d.path)}><I n="folder" s={11} /></button>
+                        {isFailed && d.url && (
+                          <button className="btn" title="Retry download" onClick={() => retryDownload(d)}><I n="refresh" s={11} /></button>
+                        )}
                         {(String(d.status).toLowerCase().includes('complete') || String(d.status).toLowerCase().includes('completed')) && (
                           <button className="btn" onClick={() => d.filePath ? setPlayingVideo(d.filePath) : d.path && window.electronAPI?.openPath?.(d.path)}><I n="play" s={11} /></button>
                         )}

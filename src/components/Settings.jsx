@@ -1,5 +1,5 @@
-import React, { useState, useRef, useEffect } from "react";
-import { User, Layers, Bell, Palette, Link as LinkIcon, Key, Shield, Camera, Trash2, Check, X, Edit2, Globe, Lock, ShieldCheck, Cpu , FileText } from "lucide-react";
+import React, { useState, useRef, useEffect, useCallback } from "react";
+import { User, Layers, Bell, Palette, Link as LinkIcon, Key, Shield, Camera, Trash2, Check, X, Edit2, Globe, Lock, ShieldCheck, Cpu , FileText, RefreshCw, Moon } from "lucide-react";
 
 const BrandRowComp = ({ brand, onUpdateName, onUpdateLogo, onUpdateProxy, onAutoAssignProxy }) => {
   const [editing, setEditing] = useState(false);
@@ -454,6 +454,252 @@ const BrandsSection = ({ brands = [], onUpdateName, onUpdateLogo, onUpdateProxy,
   </div>
 );
 
+const ToggleRow = ({ label, description, checked, onChange, disabled = false }) => (
+  <label className={`flex items-start justify-between gap-4 py-3 ${disabled ? 'opacity-50' : 'cursor-pointer'}`}>
+    <span>
+      <span className="block text-sm font-medium text-[var(--text-primary)]">{label}</span>
+      {description && <span className="block text-[11px] mt-0.5 text-[var(--text-tertiary)]">{description}</span>}
+    </span>
+    <input type="checkbox" className="mt-1 w-4 h-4 accent-emerald-400" checked={!!checked} disabled={disabled} onChange={e => onChange(e.target.checked)} />
+  </label>
+);
+
+const SecuritySection = () => {
+  const [settings, setSettings] = useState(null);
+  const [permissions, setPermissions] = useState([]);
+  const [update, setUpdate] = useState({ status: 'idle' });
+  const [checking, setChecking] = useState(false);
+
+  const load = useCallback(async () => {
+    const api = window.electronAPI;
+    if (!api?.getPrivacySettings) return;
+    try {
+      const [s, p] = await Promise.all([api.getPrivacySettings(), api.getSitePermissions?.() || []]);
+      setSettings(s);
+      setPermissions(Array.isArray(p) ? p : []);
+    } catch (_) { }
+  }, []);
+
+  useEffect(() => {
+    load();
+    const api = window.electronAPI;
+    const offSettings = api?.onPrivacySettingsChange?.(s => setSettings(s));
+    const offUpdate = api?.onUpdateStatus?.(s => setUpdate(s || { status: 'idle' }));
+    return () => { if (typeof offSettings === 'function') offSettings(); if (typeof offUpdate === 'function') offUpdate(); };
+  }, [load]);
+
+  const patch = async (next) => {
+    setSettings(prev => ({ ...(prev || {}), ...next }));
+    try {
+      const res = await window.electronAPI?.setPrivacySettings?.(next);
+      if (res?.settings) setSettings(res.settings);
+    } catch (_) { }
+  };
+
+  const setPermission = async (item, allowed) => {
+    try {
+      await window.electronAPI?.setSitePermission?.({ origin: item.origin, permission: item.permission, allowed });
+      setPermissions(prev => prev.filter(p => !(p.origin === item.origin && p.permission === item.permission)));
+    } catch (_) { }
+  };
+
+  const checkUpdates = async () => {
+    setChecking(true);
+    try {
+      const res = await window.electronAPI?.checkForUpdates?.();
+      if (res) setUpdate(res);
+    } catch (_) { }
+    setChecking(false);
+  };
+
+  const statusText = {
+    idle: 'Not checked yet',
+    'dev-mode': 'Dev build — updates work in the installed app',
+    checking: 'Checking for updates…',
+    available: `Update available${update.version ? ' — v' + update.version : ''}`,
+    'up-to-date': `You are up to date${update.version ? ' — v' + update.version : ''}`,
+    downloading: `Downloading update… ${update.percent || 0}%`,
+    downloaded: `Update ready${update.version ? ' — v' + update.version : ''}`,
+    error: `Update check failed: ${update.error || 'unknown error'}`
+  }[update.status] || String(update.status);
+
+  return (
+    <div className="animate-fade-in space-y-6">
+      <div className="bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)] overflow-hidden">
+        <div className="border-b border-[var(--border-subtle)] px-6 py-4 bg-white/[0.02] flex items-center gap-2 text-[var(--text-primary)] font-semibold text-sm">
+          <ShieldCheck size={16} className="text-[var(--text-secondary)]" /> Shields & Privacy
+        </div>
+        <div className="px-6 py-2 divide-y divide-[var(--border-subtle)]">
+          <ToggleRow label="Shields enabled" description="Block trackers and upgrade HTTP links before pages load." checked={settings?.shields?.enabled !== false} onChange={v => patch({ shields: { enabled: v } })} />
+          <ToggleRow label="Block trackers" description="Network-level blocking of common ad/analytics hosts." checked={settings?.shields?.blockTrackers !== false} disabled={settings?.shields?.enabled === false} onChange={v => patch({ shields: { blockTrackers: v } })} />
+          <ToggleRow label="HTTPS-First" description="Try HTTPS on every HTTP navigation; fall back if unavailable." checked={settings?.httpsFirst?.enabled !== false} onChange={v => patch({ httpsFirst: { enabled: v } })} />
+        </div>
+      </div>
+
+      <div className="bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)] overflow-hidden">
+        <div className="border-b border-[var(--border-subtle)] px-6 py-4 bg-white/[0.02] flex items-center gap-2 text-[var(--text-primary)] font-semibold text-sm">
+          <Moon size={16} className="text-[var(--text-secondary)]" /> Memory Saver
+        </div>
+        <div className="px-6 py-2 divide-y divide-[var(--border-subtle)]">
+          <ToggleRow label="Automatic tab sleep & discard" description="Idle tabs sleep, then free their memory. Playing and pinned tabs stay live." checked={settings?.memorySaver?.enabled !== false} onChange={v => patch({ memorySaver: { enabled: v } })} />
+          <div className="py-3 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-medium text-[var(--text-primary)]">Sleep after</div>
+              <div className="text-[11px] text-[var(--text-tertiary)]">Throttle timers on tabs unused for this long</div>
+            </div>
+            <select className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg text-xs text-[var(--text-primary)] px-3 py-1.5 outline-none" value={Math.round((settings?.memorySaver?.sleepAfterMs || 600000) / 60000)} onChange={e => patch({ memorySaver: { sleepAfterMs: Number(e.target.value) * 60000 } })}>
+              {[2, 5, 10, 20, 30].map(m => <option key={m} value={m}>{m} minutes</option>)}
+            </select>
+          </div>
+          <div className="py-3 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-medium text-[var(--text-primary)]">Free memory after</div>
+              <div className="text-[11px] text-[var(--text-tertiary)]">Unload page; it reloads when you click the tab</div>
+            </div>
+            <select className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg text-xs text-[var(--text-primary)] px-3 py-1.5 outline-none" value={Math.round((settings?.memorySaver?.discardAfterMs || 1800000) / 60000)} onChange={e => patch({ memorySaver: { discardAfterMs: Number(e.target.value) * 60000 } })}>
+              {[10, 20, 30, 60, 120].map(m => <option key={m} value={m}>{m} minutes</option>)}
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div className="bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)] overflow-hidden">
+        <div className="border-b border-[var(--border-subtle)] px-6 py-4 bg-white/[0.02] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-[var(--text-primary)] font-semibold text-sm"><RefreshCw size={16} className="text-[var(--text-secondary)]" /> Updates</div>
+          <button onClick={checkUpdates} disabled={checking} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-white bg-white/5 hover:bg-white/10 border border-white/10 transition-colors disabled:opacity-50">
+            <RefreshCw size={12} className={checking ? 'animate-spin' : ''} /> {checking ? 'Checking…' : 'Check now'}
+          </button>
+        </div>
+        <div className="px-6 py-2 divide-y divide-[var(--border-subtle)]">
+          <ToggleRow label="Auto-update" description="Download updates in the background and install on restart." checked={settings?.autoUpdate?.enabled !== false} onChange={v => patch({ autoUpdate: { enabled: v } })} />
+          <div className="py-3 flex items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-medium text-[var(--text-primary)]">{statusText}</div>
+              {update.status === 'downloading' && <div className="mt-2 h-1 w-48 bg-white/10 rounded-full overflow-hidden"><div className="h-full bg-emerald-400" style={{ width: `${update.percent || 0}%` }} /></div>}
+            </div>
+            {update.status === 'downloaded' && <button onClick={() => window.electronAPI?.quitAndInstall?.()} className="px-3 py-1.5 rounded-lg text-xs font-medium text-white bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/30 transition-colors">Install & Restart</button>}
+          </div>
+        </div>
+      </div>
+
+      <div className="bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)] overflow-hidden">
+        <div className="border-b border-[var(--border-subtle)] px-6 py-4 bg-white/[0.02] flex items-center gap-2 text-[var(--text-primary)] font-semibold text-sm">
+          <Lock size={16} className="text-[var(--text-secondary)]" /> Site Permissions
+        </div>
+        <div className="p-6">
+          {permissions.length === 0 ? (
+            <p className="text-sm text-[var(--text-tertiary)] text-center py-6">No saved site decisions yet. Requests appear inside the tab and can be remembered here.</p>
+          ) : (
+            <div className="space-y-2">
+              {permissions.map((p, i) => (
+                <div key={`${p.origin}-${p.permission}-${i}`} className="flex flex-wrap items-center gap-3 p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium text-[var(--text-primary)] truncate" title={p.origin}>{p.origin}</div>
+                    <div className="text-[10px] text-[var(--text-tertiary)]">{p.permission} · {p.allowed ? 'Allowed' : 'Blocked'}</div>
+                  </div>
+                  <button onClick={() => setPermission(p, true)} className={`px-2.5 py-1 rounded-md text-[11px] border transition-colors ${p.allowed ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30' : 'bg-white/5 text-[var(--text-secondary)] border-white/10 hover:bg-white/10'}`}>Allow</button>
+                  <button onClick={() => setPermission(p, false)} className={`px-2.5 py-1 rounded-md text-[11px] border transition-colors ${!p.allowed ? 'bg-red-500/15 text-red-400 border-red-500/30' : 'bg-white/5 text-[var(--text-secondary)] border-white/10 hover:bg-white/10'}`}>Block</button>
+                  <button onClick={() => setPermission(p, null)} title="Forget decision" className="w-7 h-7 flex items-center justify-center rounded-md bg-white/5 hover:bg-white/10 text-[var(--text-tertiary)] hover:text-white border border-white/10 transition-colors"><Trash2 size={12} /></button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const PerformanceSection = () => {
+  const [perfMode, setPerfMode] = useState(() => {
+    try { return localStorage.getItem('smm_perf_mode') === 'balanced' ? 'balanced' : 'turbo'; } catch (_) { return 'turbo'; }
+  });
+  const [hardwareAcceleration, setHardwareAcceleration] = useState(true);
+  const [needsRestart, setNeedsRestart] = useState(false);
+
+  useEffect(() => {
+    const sync = () => {
+      try { setPerfMode(localStorage.getItem('smm_perf_mode') === 'balanced' ? 'balanced' : 'turbo'); } catch (_) { }
+    };
+    const onStorage = (e) => { if (!e || e.key === 'smm_perf_mode') sync(); };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('smm-perf-mode-changed', sync);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('smm-perf-mode-changed', sync);
+    };
+  }, []);
+
+  useEffect(() => {
+    window.electronAPI?.getPerformanceConfig?.().then(cfg => {
+      if (cfg && typeof cfg.hardwareAcceleration === 'boolean') setHardwareAcceleration(cfg.hardwareAcceleration);
+    }).catch(() => { });
+  }, []);
+
+  const changePerfMode = (nextMode) => {
+    const mode = nextMode === 'balanced' ? 'balanced' : 'turbo';
+    setPerfMode(mode);
+    try {
+      localStorage.setItem('smm_perf_mode', mode);
+      window.dispatchEvent(new Event('smm-perf-mode-changed'));
+    } catch (_) { }
+  };
+
+  const changeHardwareAcceleration = async (enabled) => {
+    const next = !!enabled;
+    setHardwareAcceleration(next);
+    try {
+      const result = await window.electronAPI?.setPerformanceConfig?.({ hardwareAcceleration: next });
+      setNeedsRestart(Boolean(result?.success && result?.needsRestart));
+    } catch (_) { }
+  };
+
+  return (
+    <div className="animate-fade-in space-y-6">
+      <div className="bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)] overflow-hidden">
+        <div className="border-b border-[var(--border-subtle)] px-6 py-4 bg-white/[0.02] flex items-center gap-2 text-[var(--text-primary)] font-semibold text-sm">
+          <Cpu size={16} className="text-[var(--text-secondary)]" /> Performance
+        </div>
+        <div className="px-6 py-2 divide-y divide-[var(--border-subtle)]">
+          <div className="py-3 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-medium text-[var(--text-primary)]">Performance mode</div>
+              <div className="text-[11px] text-[var(--text-tertiary)]">Turbo hidden tabs jaldi sleep karta hai; Balanced zyada tabs warm rakhta hai.</div>
+            </div>
+            <select className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg text-xs text-[var(--text-primary)] px-3 py-1.5 outline-none" value={perfMode} onChange={e => changePerfMode(e.target.value)}>
+              <option value="turbo">Turbo (Fastest)</option>
+              <option value="balanced">Balanced (Stable)</option>
+            </select>
+          </div>
+
+          <ToggleRow
+            label="GPU Acceleration"
+            description="Faster UI rendering. Agar webviews gray/blank aayein to ise off karke restart karein."
+            checked={hardwareAcceleration}
+            onChange={changeHardwareAcceleration}
+          />
+
+          {needsRestart && (
+            <div className="py-3 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-sm font-medium text-amber-300">Restart required</div>
+                <div className="text-[11px] text-[var(--text-tertiary)]">GPU setting save ho gayi hai — apply karne ke liye app restart karein.</div>
+              </div>
+              <button onClick={() => window.electronAPI?.restartApp?.()} className="px-3 py-1.5 rounded-lg text-xs font-medium text-white bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/30 transition-colors">
+                Restart now
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)] p-4 text-[11px] leading-relaxed text-[var(--text-tertiary)]">
+        Memory Saver aur privacy controls <span className="text-[var(--text-secondary)]">Security</span> tab me hain. GPU off karne ke baad agar tabs phir bhi blank dikhein, app ko poora band karke dobara kholein.
+      </div>
+    </div>
+  );
+};
+
 const PlaceholderSection = ({ icon: Icon, text }) => (
   <div className="animate-fade-in p-8 text-center text-[var(--text-tertiary)] bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)]">
     <Icon size={24} className="mx-auto mb-3 opacity-50" />
@@ -471,6 +717,7 @@ export default function Settings({ userProfile, brands, onUpdateProfile, onUpdat
     { id: 'appearance', label: 'Appearance', icon: Palette },
     { id: 'integrations', label: 'Integrations', icon: LinkIcon },
     { id: 'api', label: 'API Keys', icon: Key },
+    { id: 'performance', label: 'Performance', icon: Cpu },
     { id: 'security', label: 'Security', icon: Shield },
     { id: 'notes', label: 'Notes & Shortcuts', icon: FileText },
     ];
@@ -514,7 +761,8 @@ export default function Settings({ userProfile, brands, onUpdateProfile, onUpdat
         {activeTab === 'appearance' && <PlaceholderSection icon={Palette} text="Appearance settings managed globally." />}
         {activeTab === 'integrations' && <PlaceholderSection icon={LinkIcon} text="Integrations managed per workspace." />}
         {activeTab === 'api' && <PlaceholderSection icon={Key} text="API Keys isolated to sessions." />}
-        {activeTab === 'security' && <PlaceholderSection icon={Shield} text="Enterprise security parameters active." />}
+        {activeTab === 'performance' && <PerformanceSection />}
+        {activeTab === 'security' && <SecuritySection />}
       </div>
     </div>
   );

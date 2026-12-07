@@ -1,4 +1,5 @@
-const { app, BrowserWindow, ipcMain, shell, protocol, net, dialog, Menu, clipboard, nativeImage, nativeTheme } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, protocol, net, dialog, Menu, clipboard, nativeImage, nativeTheme, webContents, session } = require('electron');
+const { autoUpdater } = require('electron-updater');
 const path = require('path');
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -16,9 +17,23 @@ const lastDownloadDirPerBrand = new Map();
 const activeDownloadControllers = new Map();
 const __menuIconCache = new Map();
 
-// Stability-first mode for embedded webviews on Windows:
-// avoid renderer/GPU access-violation crashes that surface as gray screens.
-app.disableHardwareAcceleration();
+// Performance config: GPU acceleration is ON by default (big UI/lag win).
+// On machines that show gray webviews it can be switched OFF from
+// Browser Settings → Performance without editing code.
+function readPerformanceConfig() {
+    try {
+        const cfgPath = path.join(app.getPath('documents'), 'SMM_Suite_Pro_Vault', 'performance.json');
+        if (fs.existsSync(cfgPath)) {
+            const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+            return { hardwareAcceleration: cfg.hardwareAcceleration !== false };
+        }
+    } catch (_) { }
+    return { hardwareAcceleration: true };
+}
+const performanceConfig = readPerformanceConfig();
+if (!performanceConfig.hardwareAcceleration) {
+    app.disableHardwareAcceleration();
+}
 function glyphMenuIcon(glyph) {
     try {
         if (__menuIconCache.has(glyph)) return __menuIconCache.get(glyph);
@@ -82,6 +97,263 @@ function applyStealthHeadersForSession(ses) {
         }
         callback({ requestHeaders: headers });
     });
+}
+// ============================================================
+// WORKSPACE ISOLATION
+// Cookies/localStorage/cache are already isolated by `persist:<brandId>`.
+// This layer additionally makes the *fingerprint* differ per workspace
+// (canvas / WebGL / audio / CPU hints), removes the Electron app token
+// from the User-Agent, and stops WebRTC from leaking private LAN IPs.
+// ============================================================
+function getBrandIdForSession(ses) {
+    try {
+        if (!ses) return null;
+        if (ses.__smmBrandId) return ses.__smmBrandId;
+        const sp = ses.getStoragePath ? ses.getStoragePath() : '';
+        const m = String(sp || '').match(/brand-\d+/i);
+        if (m && m[0]) {
+            ses.__smmBrandId = m[0].toLowerCase();
+            return ses.__smmBrandId;
+        }
+    } catch (_) { }
+    return null;
+}
+function brandSeedFromId(brandId) {
+    const str = String(brandId || 'smm-default');
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0) || 1;
+}
+function getPlainChromeUserAgent() {
+    const full = process.versions.chrome || '148.0.0.0';
+    const major = String(full).split('.')[0] || '148';
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+}
+// Serialized with Function#toString and injected into the page's main world
+// via CDP `Page.addScriptToEvaluateOnNewDocument` (runs before any page JS).
+// Must not reference anything outside its own scope.
+function __smmFingerprintPatcher(cfg) {
+    try {
+        var SEED = ((cfg && cfg.seed) >>> 0) || 1;
+        var w = window;
+        var rnd = (function (a) {
+            return function () {
+                a |= 0; a = a + 0x6D2B79F5 | 0;
+                var t = Math.imul(a ^ a >>> 15, 1 | a);
+                t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+                return ((t ^ t >>> 14) >>> 0) / 4294967296;
+            };
+        })(SEED ^ 0x9e3779b9);
+        var NOISE = new Int8Array(256);
+        for (var ni = 0; ni < 256; ni++) NOISE[ni] = Math.round(rnd() * 2 - 1);
+
+        function applyNoise(data, cw, ch) {
+            var total = (cw * ch) | 0;
+            if (!total || !data || !data.length) return;
+            var step = Math.max(1, Math.floor(total / 96));
+            for (var p = 0; p < total; p += step) {
+                var n = NOISE[((p * 7) + SEED) & 255];
+                if (!n) continue;
+                var idx = p * 4;
+                if (idx + 2 >= data.length) break;
+                data[idx] = Math.min(255, Math.max(0, data[idx] + n));
+                data[idx + 1] = Math.min(255, Math.max(0, data[idx + 1] + n));
+                data[idx + 2] = Math.min(255, Math.max(0, data[idx + 2] + n));
+            }
+        }
+
+        // ---- Canvas 2D ----
+        var C2D = w.CanvasRenderingContext2D && w.CanvasRenderingContext2D.prototype;
+        var nativeGetImageData = C2D && C2D.getImageData;
+        if (C2D && nativeGetImageData && !C2D.__smmNoise) {
+            C2D.getImageData = function () {
+                var out = nativeGetImageData.apply(this, arguments);
+                try { applyNoise(out.data, out.width, out.height); } catch (e) { }
+                return out;
+            };
+            C2D.__smmNoise = true;
+        }
+        var CanvasProto = w.HTMLCanvasElement && w.HTMLCanvasElement.prototype;
+        if (CanvasProto && !CanvasProto.__smmNoise) {
+            var nativeToDataURL = CanvasProto.toDataURL;
+            var nativeToBlob = CanvasProto.toBlob;
+            var cloneWithNoise = function (el) {
+                var cw = el.width | 0, ch = el.height | 0;
+                if (!cw || !ch || cw * ch > 4000000) return null;
+                var tmp = document.createElement('canvas');
+                tmp.width = cw; tmp.height = ch;
+                var ctx = tmp.getContext('2d');
+                if (!ctx) return null;
+                ctx.drawImage(el, 0, 0);
+                if (nativeGetImageData) {
+                    var img = nativeGetImageData.call(ctx, 0, 0, cw, ch);
+                    applyNoise(img.data, cw, ch);
+                    ctx.putImageData(img, 0, 0);
+                }
+                return tmp;
+            };
+            if (nativeToDataURL) {
+                CanvasProto.toDataURL = function () {
+                    try {
+                        var tmp = cloneWithNoise(this);
+                        if (tmp) return nativeToDataURL.apply(tmp, arguments);
+                    } catch (e) { }
+                    return nativeToDataURL.apply(this, arguments);
+                };
+            }
+            if (nativeToBlob) {
+                CanvasProto.toBlob = function (cb, type, quality) {
+                    try {
+                        var tmp = cloneWithNoise(this);
+                        if (tmp) return nativeToBlob.call(tmp, cb, type, quality);
+                    } catch (e) { }
+                    return nativeToBlob.call(this, cb, type, quality);
+                };
+            }
+            CanvasProto.__smmNoise = true;
+        }
+
+        // ---- WebGL vendor / renderer ----
+        var GPUS = [
+            { v: 'Google Inc. (Intel)', r: 'ANGLE (Intel, Intel(R) UHD Graphics 620 (0x00005917) Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+            { v: 'Google Inc. (AMD)', r: 'ANGLE (AMD, AMD Radeon RX 580 Series Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+            { v: 'Google Inc. (Intel)', r: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+            { v: 'Google Inc. (NVIDIA)', r: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+            { v: 'Google Inc. (AMD)', r: 'ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)' }
+        ];
+        var gpu = GPUS[(SEED >>> 12) % GPUS.length];
+        function patchGL(proto) {
+            if (!proto || proto.__smmGL) return;
+            var nativeGetParameter = proto.getParameter;
+            if (!nativeGetParameter) return;
+            proto.getParameter = function (p) {
+                try {
+                    if (p === 37445) return gpu.v;
+                    if (p === 37446) return gpu.r;
+                } catch (e) { }
+                return nativeGetParameter.apply(this, arguments);
+            };
+            proto.__smmGL = true;
+        }
+        patchGL(w.WebGLRenderingContext && w.WebGLRenderingContext.prototype);
+        patchGL(w.WebGL2RenderingContext && w.WebGL2RenderingContext.prototype);
+
+        // ---- Audio fingerprint noise ----
+        try {
+            if (w.AudioBuffer && w.AudioBuffer.prototype && w.AudioBuffer.prototype.getChannelData && !w.AudioBuffer.prototype.__smmAudio) {
+                var nativeChannel = w.AudioBuffer.prototype.getChannelData;
+                var touched = new WeakSet();
+                w.AudioBuffer.prototype.getChannelData = function () {
+                    var data = nativeChannel.apply(this, arguments);
+                    try {
+                        if (data && data.length && !touched.has(this)) {
+                            touched.add(this);
+                            // Add a tiny, positive, per-workspace DC offset to a
+                            // few samples. This changes the audio fingerprint
+                            // hash but is completely inaudible.
+                            var spots = 6 + (SEED % 13);
+                            var amp = 2e-4 + (SEED % 1009) * 1e-6;
+                            for (var k = 0; k < spots; k++) {
+                                var pos = ((SEED ^ Math.imul(k + 1, 2654435761)) >>> 0) % data.length;
+                                // Push away from zero so the absolute-value sum
+                                // (used by audio fingerprinting) always changes.
+                                data[pos] = data[pos] >= 0 ? data[pos] + amp : data[pos] - amp;
+                            }
+                        }
+                    } catch (e) { }
+                    return data;
+                };
+                w.AudioBuffer.prototype.__smmAudio = true;
+            }
+        } catch (e) { }
+
+        // ---- Hardware hints ----
+        try {
+            var coresList = [2, 4, 6, 8, 10, 12, 16];
+            var cores = coresList[SEED % coresList.length];
+            Object.defineProperty(navigator, 'hardwareConcurrency', { configurable: true, get: function () { return cores; } });
+        } catch (e) { }
+        try {
+            if ('deviceMemory' in navigator) {
+                var memList = [8, 16];
+                var mem = memList[(SEED >>> 2) & 1];
+                Object.defineProperty(navigator, 'deviceMemory', { configurable: true, get: function () { return mem; } });
+            }
+        } catch (e) { }
+    } catch (e) { }
+}
+function buildFingerprintScript(brandId) {
+    const payload = { seed: brandSeedFromId(brandId) };
+    return `(${__smmFingerprintPatcher.toString()})(${JSON.stringify(payload)});`;
+}
+function applyWebRTCProtection(contents, brandId) {
+    try {
+        if (!contents || contents.isDestroyed()) return;
+        let hasProxy = false;
+        try {
+            const sp = contents.session?.getStoragePath?.() || '';
+            const dataFile = path.join(app.getPath('userData'), 'smm-user-data.json');
+            if (sp && fs.existsSync(dataFile)) {
+                const db = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
+                const found = (db.brands || []).find(b => sp.includes(b.id));
+                hasProxy = !!(found && found.proxy && String(found.proxy).trim());
+            }
+        } catch (_) { }
+        // `disable_non_proxied_udp` when a proxy exists (no WebRTC outside it),
+        // otherwise only expose the default public interface (no LAN IPs).
+        contents.setWebRTCIPHandlingPolicy(hasProxy ? 'disable_non_proxied_udp' : 'default_public_interface_only');
+    } catch (e) {
+        console.warn('[Isolation] WebRTC policy failed:', e.message);
+    }
+}
+function applyFingerprintIsolation(contents) {
+    try {
+        if (!contents || contents.isDestroyed()) return;
+        const brandId = getBrandIdForSession(contents.session);
+        if (!brandId) return;
+        if (!contents.__smmIsolationSource) {
+            contents.__smmIsolationSource = buildFingerprintScript(brandId);
+        }
+        const source = contents.__smmIsolationSource;
+        const register = async () => {
+            try {
+                if (!contents.debugger.isAttached()) contents.debugger.attach('1.3');
+                await contents.debugger.sendCommand('Page.enable').catch(() => { });
+                await contents.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source });
+                console.log(`[Isolation] Fingerprint hardening active for ${brandId}`);
+            } catch (e) {
+                contents.__smmFingerprintInstalled = false;
+                console.warn(`[Isolation] CDP inject failed for ${brandId}:`, e.message);
+            }
+        };
+        if (!contents.__smmFingerprintInstalled) {
+            contents.__smmFingerprintInstalled = true;
+            register();
+        }
+        // The first document can start loading before the CDP registration
+        // reaches the target, and a same-URL reload would not trigger the
+        // "new URL" branch. So patch the current document on every load too.
+        const patchCurrentDocument = async () => {
+            try {
+                if (!contents.debugger.isAttached()) contents.debugger.attach('1.3');
+                await contents.debugger.sendCommand('Runtime.evaluate', {
+                    expression: source,
+                    silent: true,
+                }).catch(() => { });
+            } catch (_) { }
+        };
+        patchCurrentDocument();
+        if (!contents.__smmIsolationHooked) {
+            contents.__smmIsolationHooked = true;
+            contents.on('dom-ready', () => { patchCurrentDocument(); });
+            contents.on('did-finish-load', () => { patchCurrentDocument(); });
+        }
+    } catch (e) {
+        console.warn('[Isolation] apply failed:', e.message);
+    }
 }
 function sendToMainWindow(channel, payload) {
     try {
@@ -274,6 +546,238 @@ const NOTES_FILE = path.join(USER_DATA_DIR, 'notes.json');
 const JOURNAL_DB_PATH = path.join(USER_DATA_DIR, 'content_journal.json');
 const URL_HISTORY_FILE = path.join(USER_DATA_DIR, 'url-history.json');
 const PASSWORDS_FILE = path.join(USER_DATA_DIR, 'passwords.json');
+const PRIVACY_SETTINGS_FILE = path.join(USER_DATA_DIR, 'privacy-settings.json');
+
+// ─── PRIVACY / SHIELDS / MEMORY SAVER / UPDATES ──────────────────────────
+const DEFAULT_PRIVACY_SETTINGS = {
+    memorySaver: { enabled: true, sleepAfterMs: 10 * 60 * 1000, discardAfterMs: 30 * 60 * 1000 },
+    shields: { enabled: true, blockTrackers: true },
+    httpsFirst: { enabled: true },
+    permissions: {},
+    shieldSiteRules: {},
+    autoUpdate: { enabled: true }
+};
+function deepMerge(base, patch) {
+    const out = { ...base };
+    for (const [k, v] of Object.entries(patch || {})) {
+        // An explicit empty map means "clear all entries" (site rules / permissions).
+        if (v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 0 &&
+            (k === 'shieldSiteRules' || k === 'permissions')) {
+            out[k] = {};
+            continue;
+        }
+        if (v && typeof v === 'object' && !Array.isArray(v) && base[k] && typeof base[k] === 'object' && !Array.isArray(base[k])) out[k] = deepMerge(base[k], v);
+        else out[k] = v;
+    }
+    return out;
+}
+function loadPrivacySettings() {
+    try {
+        if (fs.existsSync(PRIVACY_SETTINGS_FILE)) {
+            return deepMerge(DEFAULT_PRIVACY_SETTINGS, JSON.parse(fs.readFileSync(PRIVACY_SETTINGS_FILE, 'utf8')));
+        }
+    } catch (e) {
+        console.error('[Privacy] Failed to load settings:', e.message);
+    }
+    return deepMerge(DEFAULT_PRIVACY_SETTINGS, {});
+}
+let privacySettings = loadPrivacySettings();
+function persistPrivacySettings() {
+    try { fs.writeFileSync(PRIVACY_SETTINGS_FILE, JSON.stringify(privacySettings, null, 2)); } catch (e) { console.error('[Privacy] Save failed:', e.message); }
+    sendToMainWindow('privacy-settings-changed', privacySettings);
+}
+function permissionKey(origin, permission) { return `${origin}|${permission}`; }
+
+const shieldStats = { blocked: 0, upgraded: 0, byTab: {} };
+let shieldNotifyTimer = null;
+function getShieldStats() {
+    return { blocked: shieldStats.blocked, upgraded: shieldStats.upgraded, total: shieldStats.blocked + shieldStats.upgraded, byTab: { ...shieldStats.byTab } };
+}
+function recordShieldEvent(kind, webContentsId) {
+    const key = kind === 'blocked' ? 'blocked' : 'upgraded';
+    const id = Number(webContentsId) || 0;
+    shieldStats[key] += 1;
+    if (!shieldStats.byTab[id]) shieldStats.byTab[id] = { blocked: 0, upgraded: 0 };
+    shieldStats.byTab[id][key] += 1;
+    if (!shieldNotifyTimer) {
+        shieldNotifyTimer = setTimeout(() => { shieldNotifyTimer = null; sendToMainWindow('shield-stats', getShieldStats()); }, 1200);
+    }
+}
+
+// Small, conservative tracker/ad host list. Full custom filter lists are optional;
+// blocking at the network layer still saves CPU, RAM and bandwidth.
+const TRACKER_HOSTS = [
+    'doubleclick.net', 'googleadservices.com', 'googlesyndication.com', 'adservice.google.com',
+    'google-analytics.com', 'googletagmanager.com', 'analytics.tiktok.com', 'scorecardresearch.com',
+    'quantserve.com', 'taboola.com', 'outbrain.com', 'adsrvr.org', 'adnxs.com', 'criteo.com'
+];
+function isTrackerUrl(rawUrl) {
+    try {
+        const host = new URL(rawUrl).hostname.toLowerCase();
+        return TRACKER_HOSTS.some((h) => host === h || host.endsWith('.' + h));
+    } catch (_) { return false; }
+}
+function getRequestOrigin(details) {
+    try { return new URL(details?.requestingUrl || details?.url || '').origin; } catch (_) { return ''; }
+}
+const shieldedSessions = new WeakSet();
+const permissionSessions = new WeakSet();
+// HTTPS-First bookkeeping keyed by webContents id. onBeforeRequest only gives
+// us the id, so a WeakMap on the contents object cannot be used there.
+const httpsAttemptsById = new Map(); // id -> Map(httpsUrl -> originalHttpUrl)
+const httpsFailedById = new Map();   // id -> Set(host)
+function getWebContentsId(details) {
+    return Number(details?.webContentsId ?? details?.webContents?.id ?? 0) || 0;
+}
+function rememberHttpsAttempt(id, httpsUrl, originalUrl) {
+    if (!id) return;
+    let attempts = httpsAttemptsById.get(id);
+    if (!attempts) { attempts = new Map(); httpsAttemptsById.set(id, attempts); }
+    attempts.set(httpsUrl, originalUrl);
+}
+function isHttpsFailed(id, host) {
+    return Boolean(httpsFailedById.get(id)?.has(host));
+}
+function markHttpsFailed(id, host) {
+    if (!id || !host) return;
+    let failed = httpsFailedById.get(id);
+    if (!failed) { failed = new Set(); httpsFailedById.set(id, failed); }
+    failed.add(host);
+}
+function applyPrivacyHooksToSession(ses) {
+    if (!ses) return;
+    if (!shieldedSessions.has(ses)) {
+        shieldedSessions.add(ses);
+        try {
+            ses.webRequest.onBeforeRequest({ urls: ['*://*/*'] }, (details, callback) => {
+                try {
+                    const wcId = getWebContentsId(details);
+                    const origin = getRequestOrigin(details);
+                    const rule = privacySettings.shieldSiteRules?.[origin] || {};
+
+                    // HTTPS-First at the network layer also covers loadURL() calls,
+                    // which do not always emit a will-navigate event in Electron.
+                    if (details.resourceType === 'mainFrame' && privacySettings.httpsFirst?.enabled !== false && /^http:\/\//i.test(details.url || '')) {
+                        const upgrade = upgradeToHttps(details.url);
+                        if (upgrade && rule.https !== false && !isHttpsFailed(wcId, upgrade.host)) {
+                            rememberHttpsAttempt(wcId, upgrade.url, details.url);
+                            recordShieldEvent('upgraded', wcId);
+                            callback({ redirectURL: upgrade.url });
+                            return;
+                        }
+                    }
+
+                    const shieldsOn = privacySettings.shields?.enabled !== false && privacySettings.shields?.blockTrackers !== false && rule.trackers !== false;
+                    if (shieldsOn && isTrackerUrl(details.url)) {
+                        recordShieldEvent('blocked', wcId);
+                        callback({ cancel: true });
+                        return;
+                    }
+                } catch (_) { }
+                callback({});
+            });
+        } catch (e) { console.error('[Shields] onBeforeRequest failed:', e.message); }
+    }
+    if (!permissionSessions.has(ses)) {
+        permissionSessions.add(ses);
+        try {
+            ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+                try {
+                    const requestingUrl = details?.requestingUrl || wc.getURL() || '';
+                    const origin = new URL(requestingUrl).origin;
+                    const key = permissionKey(origin, permission);
+                    const saved = privacySettings.permissions?.[key];
+                    if (saved === true || saved === false) { callback(saved); return; }
+                    const requestId = 'perm-' + (++permissionRequestCounter);
+                    pendingPermissions.set(requestId, { callback, permKey: key });
+                    sendToMainWindow('app-permission-request', {
+                        requestId,
+                        webContentsId: wc.id,
+                        host: origin,
+                        permission,
+                        requestingUrl
+                    });
+                    setTimeout(() => {
+                        if (pendingPermissions.has(requestId)) { pendingPermissions.delete(requestId); callback(false); }
+                    }, 60000);
+                } catch (_) { callback(false); }
+            });
+        } catch (e) { console.error('[Permissions] handler failed:', e.message); }
+    }
+}
+
+// HTTPS-First: attempt https on main-frame http navigations; fall back to http
+// once if the upgrade fails, then remember that host for this page.
+function upgradeToHttps(rawUrl) {
+    try {
+        const u = new URL(rawUrl);
+        if (u.protocol !== 'http:') return null;
+        u.protocol = 'https:';
+        return { url: u.toString(), host: u.host.toLowerCase() };
+    } catch (_) { return null; }
+}
+function handleHttpsNavigation(contents, event, rawUrl) {
+    if (privacySettings.httpsFirst?.enabled === false) return;
+    const attempt = upgradeToHttps(rawUrl);
+    if (!attempt) return;
+    try {
+        const origin = new URL(rawUrl).origin;
+        const rule = privacySettings.shieldSiteRules?.[origin] || {};
+        if (rule.https === false) return;
+    } catch (_) { }
+    const id = contents?.id || 0;
+    if (isHttpsFailed(id, attempt.host)) return;
+    event.preventDefault();
+    rememberHttpsAttempt(id, attempt.url, rawUrl);
+    recordShieldEvent('upgraded', id);
+    contents.loadURL(attempt.url);
+}
+function handleHttpsFailure(contents, validatedUrl) {
+    try {
+        const id = contents?.id || 0;
+        const attempts = httpsAttemptsById.get(id);
+        const original = attempts?.get(validatedUrl);
+        if (!original) return;
+        attempts.delete(validatedUrl);
+        markHttpsFailed(id, new URL(validatedUrl).host.toLowerCase());
+        contents.loadURL(original);
+    } catch (_) { }
+}
+
+let lastUpdateStatus = { status: 'idle', version: null };
+function sendUpdateStatus(status, extra = {}) {
+    lastUpdateStatus = { ...status, ...extra };
+    sendToMainWindow('update-status', lastUpdateStatus);
+}
+function installAutoUpdater() {
+    try {
+        autoUpdater.autoDownload = privacySettings.autoUpdate?.enabled !== false;
+        autoUpdater.autoInstallOnAppQuit = true;
+        autoUpdater.setFeedURL({ provider: 'github', owner: 'rushergaming7860', repo: 'SMM-Suite-Pro', releaseType: 'release' });
+        autoUpdater.on('checking-for-update', () => sendUpdateStatus({ status: 'checking' }));
+        autoUpdater.on('update-available', (info) => sendUpdateStatus({ status: 'available', version: info?.version || null }));
+        autoUpdater.on('update-not-available', (info) => sendUpdateStatus({ status: 'up-to-date', version: info?.version || null }));
+        autoUpdater.on('download-progress', (p) => sendUpdateStatus({ status: 'downloading', percent: Math.round(p.percent || 0) }));
+        autoUpdater.on('update-downloaded', async (info) => {
+            sendUpdateStatus({ status: 'downloaded', version: info?.version || null });
+            try {
+                const { response } = await dialog.showMessageBox({
+                    type: 'info',
+                    title: 'SMM Suite Pro — Update ready',
+                    message: `Version ${info?.version || ''} ne download ho gayi. Ab install karein?`,
+                    detail: 'Install ke liye app restart hogi.',
+                    buttons: ['Install & Restart', 'Later'],
+                    defaultId: 0
+                });
+                if (response === 0) autoUpdater.quitAndInstall(false, true);
+            } catch (_) { }
+        });
+        autoUpdater.on('error', (err) => sendUpdateStatus({ status: 'error', error: String(err?.message || err) }));
+        if (app.isPackaged && privacySettings.autoUpdate?.enabled !== false) {
+            setTimeout(() => { autoUpdater.checkForUpdates().catch(() => {}); }, 8000);
+        }
+    } catch (e) { console.error('[Updater] init failed:', e.message); }
+}
 // Migrate legacy dev-time local files only in unpackaged/dev mode.
 // In packaged builds, never import bundled data files into user vault.
 if (!app.isPackaged) {
@@ -366,6 +870,54 @@ function resolveFfmpegDir() {
         if (fs.existsSync(path.join(fallback, 'ffmpeg.exe'))) return fallback;
     }
     return path.join(__dirname, 'bin');
+}
+
+// yt-dlp ko latest rakho: YouTube/extractors badalte rehte hain aur purana
+// binary 403 "Forbidden" deta hai (jo user ko "download kaam nahi kar raha" lagta hai).
+// Din me ek baar background me self-update chalta hai; fail ho to silently ignore.
+const YTDLP_UPDATE_STATE_FILE = path.join(VAULT_DIR, 'ytdlp-update.json');
+function readYtDlpUpdateState() {
+    try {
+        if (!fs.existsSync(YTDLP_UPDATE_STATE_FILE)) return {};
+        return JSON.parse(fs.readFileSync(YTDLP_UPDATE_STATE_FILE, 'utf-8')) || {};
+    } catch (_) {
+        return {};
+    }
+}
+function writeYtDlpUpdateState(state) {
+    try {
+        fs.writeFileSync(YTDLP_UPDATE_STATE_FILE, JSON.stringify(state, null, 2));
+    } catch (_) { }
+}
+function maybeAutoUpdateYtDlp() {
+    const ytDlpPath = resolveToolPath('yt-dlp.exe');
+    if (!path.isAbsolute(ytDlpPath)) return; // PATH installs apna khud manage karte hain
+    const state = readYtDlpUpdateState();
+    const lastCheck = state.lastCheck ? new Date(state.lastCheck).getTime() : 0;
+    if (Date.now() - lastCheck < 24 * 60 * 60 * 1000) return;
+    let finished = false;
+    const finish = (version) => {
+        if (finished) return;
+        finished = true;
+        writeYtDlpUpdateState({ lastCheck: new Date().toISOString(), version: version || state.version || null });
+    };
+    try {
+        const child = spawn(ytDlpPath, ['-U'], { windowsHide: true });
+        let out = '';
+        const timer = setTimeout(() => { try { child.kill(); } catch (_) { } finish(); }, 60000);
+        child.stdout.on('data', d => { out += d.toString(); });
+        child.stderr.on('data', d => { out += d.toString(); });
+        child.on('error', () => { clearTimeout(timer); finish(); });
+        child.on('close', (code) => {
+            clearTimeout(timer);
+            const matches = [...out.matchAll(/(?:Updated yt-dlp to|Latest version:)\s+stable@([\d.]+)/g)];
+            const version = matches.length ? matches[matches.length - 1][1] : null;
+            console.log('[yt-dlp] Auto-update check exit', code, version ? `-> ${version}` : '');
+            finish(version);
+        });
+    } catch (_) {
+        finish();
+    }
 }
 function readJsonArray(filePath) {
     try {
@@ -484,9 +1036,8 @@ app.commandLine.appendSwitch('disable-features', 'WebContentsForceDark,ForcedCol
 app.commandLine.appendSwitch('force-color-profile', 'srgb');
 // High DPI Support (kept for sharpness)
 app.commandLine.appendSwitch('high-dpi-support', '1');
-app.commandLine.appendSwitch('disable-renderer-backgrounding');
-app.commandLine.appendSwitch('disable-background-timer-throttling');
-app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+// Hidden / chhupe webviews ko ab throttle hone do — isse background CPU aur RAM
+// me kaafi kam aata hai. Audio wale tabs Chromium apne aap zinda rakhta hai.
 // Enable Site Isolation for Strict Security
 app.commandLine.appendSwitch('site-per-process');
 
@@ -537,8 +1088,162 @@ app.whenReady().then(async () => {
     });
     logActivity('APP_START', 'Application Started');
     createWindow();
+    maybeAutoUpdateYtDlp();
+    installAutoUpdater();
     // 🛡️ Initialize Ad Blocker
     ipcMain.handle('get-webview-preload-url', () => getWebviewPreloadURL());
+
+    // Webview chhupa ho to uske timers ko throttle karo; active/audio tab zinda rahe.
+    ipcMain.handle('set-webview-background-throttling', async (_event, { webContentsId, allowed }) => {
+        try {
+            const wc = webContents.fromId(Number(webContentsId));
+            if (wc && !wc.isDestroyed()) wc.setBackgroundThrottling(!!allowed);
+            return { success: true };
+        } catch (e) {
+            return { success: false, error: e.message };
+        }
+    });
+
+    // Phone / mobile emulation for a webview guest.
+    // Implemented via the DevTools protocol because Electron's
+    // `webContents.enableDeviceEmulation()` crashes on this Electron build.
+    //
+    // IMPORTANT: we intentionally do NOT override device metrics
+    // (`Emulation.setDeviceMetricsOverride`). While a metrics override is active,
+    // Electron's page zoom (`webContents.setZoomFactor`, driven by Ctrl + mouse
+    // wheel) has no visible effect — that would break the user's zoom control.
+    // Instead we only switch the User-Agent (with matching Client Hints metadata
+    // so navigator.userAgentData stays consistent and Google sign-in keeps
+    // working) and enable touch emulation. The webview already occupies a real
+    // phone-sized viewport, so mobile sites render their true mobile layout at
+    // 1:1 — nothing gets shrunk or scaled.
+    const MOBILE_EMU_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36';
+    const mobileEmulationState = new Map(); // webContentsId -> { attachedByUs, reloaded }
+    ipcMain.handle('set-mobile-emulation', async (_event, { webContentsId, enabled } = {}) => {
+        const id = Number(webContentsId);
+        try {
+            const wc = webContents.fromId(id);
+            if (!wc || wc.isDestroyed()) return { success: false, error: 'no-webcontents' };
+            const st = mobileEmulationState.get(id) || { attachedByUs: false, reloaded: false };
+            if (enabled) {
+                if (!wc.debugger.isAttached()) {
+                    wc.debugger.attach('1.3');
+                    st.attachedByUs = true;
+                }
+                mobileEmulationState.set(id, st);
+                await wc.debugger.sendCommand('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+                await wc.debugger.sendCommand('Emulation.setUserAgentOverride', {
+                    userAgent: MOBILE_EMU_UA,
+                    acceptLanguage: 'en-US,en',
+                    platform: 'Android',
+                    userAgentMetadata: {
+                        brands: [{ brand: 'Chromium', version: '148' }, { brand: 'Not/A)Brand', version: '99' }],
+                        fullVersionList: [{ brand: 'Chromium', version: '148.0.7778.265' }, { brand: 'Not/A)Brand', version: '99.0.0.0' }],
+                        fullVersion: '148.0.7778.265',
+                        platform: 'Android', platformVersion: '13.0.0', architecture: '',
+                        model: 'Pixel 7', mobile: true, bitness: '', wow64: false,
+                    },
+                });
+                // Touch events (`ontouchstart`, pointerType=touch) are only exposed
+                // on documents created AFTER the override, so reload the already
+                // loaded page once. The flag prevents a reload loop: subsequent
+                // dom-ready calls just re-assert the (already active) override.
+                if (!st.reloaded) {
+                    st.reloaded = true;
+                    setTimeout(() => {
+                        try { if (!wc.isDestroyed()) wc.reload(); } catch (_) { }
+                    }, 0);
+                }
+            } else {
+                if (wc.debugger.isAttached()) {
+                    try { await wc.debugger.sendCommand('Emulation.setTouchEmulationEnabled', { enabled: false }); } catch (_) { }
+                    try { await wc.debugger.sendCommand('Emulation.setUserAgentOverride', { userAgent: '' }); } catch (_) { }
+                    if (st.attachedByUs) { try { wc.debugger.detach(); } catch (_) { } }
+                }
+                mobileEmulationState.delete(id);
+            }
+            return { success: true };
+        } catch (e) {
+            return { success: false, error: e.message };
+        }
+    });
+
+    // ─── PERFORMANCE SETTINGS ─────────────────────────────────────────────
+    ipcMain.handle('get-performance-config', () => ({ ...performanceConfig }));
+    ipcMain.handle('set-performance-config', async (_event, patch) => {
+        try {
+            const next = { ...performanceConfig, ...(patch || {}) };
+            performanceConfig.hardwareAcceleration = next.hardwareAcceleration !== false;
+            const cfgPath = path.join(VAULT_DIR, 'performance.json');
+            fs.writeFileSync(cfgPath, JSON.stringify(performanceConfig, null, 2));
+            return { success: true, needsRestart: true, config: { ...performanceConfig } };
+        } catch (e) {
+            console.error('[Main] Failed to save performance config:', e);
+            return { success: false, error: e.message };
+        }
+    });
+    ipcMain.handle('restart-app', () => {
+        try { app.relaunch(); } catch (_) { }
+        app.exit(0);
+    });
+
+    // ─── PRIVACY / SHIELDS / MEMORY SAVER / UPDATES IPC ───────────────────
+    ipcMain.handle('get-privacy-settings', () => deepMerge(DEFAULT_PRIVACY_SETTINGS, privacySettings));
+    ipcMain.handle('set-privacy-settings', async (_event, patch) => {
+        try {
+            privacySettings = deepMerge(privacySettings, patch || {});
+            persistPrivacySettings();
+            if (autoUpdater && typeof autoUpdater.autoDownload === 'boolean') {
+                autoUpdater.autoDownload = privacySettings.autoUpdate?.enabled !== false;
+            }
+            return { success: true, settings: deepMerge(DEFAULT_PRIVACY_SETTINGS, privacySettings) };
+        } catch (e) {
+            return { success: false, error: e.message };
+        }
+    });
+    ipcMain.handle('get-shield-stats', () => getShieldStats());
+    ipcMain.handle('set-site-shield-rule', (_event, { origin, rule } = {}) => {
+        try {
+            if (!origin) return { success: false, error: 'origin required' };
+            privacySettings.shieldSiteRules = privacySettings.shieldSiteRules || {};
+            const next = { ...(privacySettings.shieldSiteRules[origin] || {}), ...(rule || {}) };
+            if (next.trackers === undefined && next.https === undefined) delete privacySettings.shieldSiteRules[origin];
+            else privacySettings.shieldSiteRules[origin] = next;
+            persistPrivacySettings();
+            return { success: true, settings: deepMerge(DEFAULT_PRIVACY_SETTINGS, privacySettings) };
+        } catch (e) { return { success: false, error: e.message }; }
+    });
+    ipcMain.handle('get-site-permissions', () => {
+        return Object.entries(privacySettings.permissions || {}).map(([key, allowed]) => {
+            const idx = key.lastIndexOf('|');
+            return { origin: key.slice(0, idx), permission: key.slice(idx + 1), allowed };
+        });
+    });
+    ipcMain.handle('set-site-permission', (_event, { origin, permission, allowed } = {}) => {
+        try {
+            if (!origin || !permission) return { success: false, error: 'origin and permission required' };
+            privacySettings.permissions = privacySettings.permissions || {};
+            const key = permissionKey(origin, permission);
+            if (allowed === null || allowed === undefined) delete privacySettings.permissions[key];
+            else privacySettings.permissions[key] = Boolean(allowed);
+            persistPrivacySettings();
+            return { success: true };
+        } catch (e) { return { success: false, error: e.message }; }
+    });
+    ipcMain.handle('check-for-updates', async () => {
+        if (!app.isPackaged) return { status: 'dev-mode', message: 'Updates are checked in installed builds only.' };
+        try {
+            const result = await autoUpdater.checkForUpdates();
+            return { status: lastUpdateStatus.status, version: result?.updateInfo?.version || lastUpdateStatus.version || null };
+        } catch (e) {
+            sendUpdateStatus({ status: 'error', error: e.message });
+            return { status: 'error', error: e.message };
+        }
+    });
+    ipcMain.handle('quit-and-install', () => {
+        try { autoUpdater.quitAndInstall(false, true); } catch (_) { }
+        return { success: true };
+    });
     // ─── NOTES IPC HANDLERS ───────────────────────────────────────────
     function getNotesData() {
         try {
@@ -782,6 +1487,18 @@ app.whenReady().then(async () => {
     // 🟢 CUSTOM RIGHT-CLICK CONTEXT MENU FOR ALL WEBVIEWS
     app.on('web-contents-created', (event, contents) => {
         applyStealthHeadersForSession(contents.session);
+        applyPrivacyHooksToSession(contents.session);
+        // WebRTC hardening only (no-op for the app UI).
+        // NOTE: JS fingerprint patching / CDP injection is intentionally NOT
+        // enabled here. It modifies Canvas/WebGL/audio APIs at page start and
+        // can be flagged as an "unsafe environment" by anti-bot/login flows
+        // (Google sign-in, Facebook checkpoints). Cookie/storage/cache
+        // isolation via `persist:<brandId>` and the WebRTC policy below are
+        // the safe isolation layers that do not affect site compatibility.
+        applyWebRTCProtection(contents, getBrandIdForSession(contents.session));
+        contents.on('did-fail-load', (_evt, _code, _desc, validatedUrl) => {
+            handleHttpsFailure(contents, validatedUrl);
+        });
         contents.on('context-menu', (e, params) => {
             const menuItems = [];
             const printableUrl = params.pageURL || contents.getURL?.() || '';
@@ -1034,6 +1751,7 @@ app.whenReady().then(async () => {
         });
     contents.on('will-navigate', (event, url) => {
             console.log(`[Main] will-navigate: ${url}`);
+            handleHttpsNavigation(contents, event, url);
         });
         contents.on('will-frame-navigate', (event) => {
             console.log(`[Main] will-frame-navigate: url=${event.url}, isMainFrame=${event.isMainFrame}`);
@@ -1171,6 +1889,13 @@ app.whenReady().then(async () => {
     });
     app.on('session-created', (session) => {
         applyStealthHeadersForSession(session);
+        // NOTE: Do NOT override the User-Agent here.
+        // Google's newer sign-in flow rejects a spoofed "Chrome" UA because the
+        // JS `navigator.userAgentData.brands` still says Chromium only, so the
+        // UA and client hints disagree -> "This browser or app may not be
+        // secure". Electron's native UA is self-consistent and gets Google's
+        // "lite" sign-in flow, which allows normal login. Verified with a
+        // standalone Electron harness: native UA = OK, Chrome UA = rejected.
         try {
             const sp = session.getStoragePath ? session.getStoragePath() : '';
             if (sp) {
@@ -1541,8 +2266,11 @@ app.whenReady().then(async () => {
             return { success: false, error: "Webview not found" };
         }
         try {
-            // 2. Attach Debugger (Access to Chrome Engine)
-            if (!targetWC.debugger.isAttached()) {
+            // 2. Attach Debugger (Access to Chrome Engine).
+            // Isolation layer may already keep the debugger attached; in that
+            // case we must NOT detach it afterwards (it holds our page script).
+            const wasAlreadyAttached = targetWC.debugger.isAttached();
+            if (!wasAlreadyAttached) {
                 targetWC.debugger.attach('1.3');
             }
             // 3. Find the Root of the DOM
@@ -1554,7 +2282,7 @@ app.whenReady().then(async () => {
                 selector: 'input[type="file"]'
             });
             if (!nodeId) {
-                targetWC.debugger.detach();
+                if (!wasAlreadyAttached) targetWC.debugger.detach();
                 throw new Error("File Input node not found on page.");
             }
             // 5. THE MAGIC: Force-Set the File
@@ -1563,12 +2291,12 @@ app.whenReady().then(async () => {
                 nodeId: nodeId
             });
             console.log("[Main] ✅ CDP Injection Successful!");
-            // 6. Detach (Cleanup)
-            targetWC.debugger.detach();
+            // 6. Detach (Cleanup) — only if we were the ones who attached.
+            if (!wasAlreadyAttached) targetWC.debugger.detach();
             return { success: true };
         } catch (err) {
             console.error("[Main] ❌ CDP Injection Failed:", err);
-            try { if (targetWC.debugger.isAttached()) targetWC.debugger.detach(); } catch (e) { }
+            try { if (targetWC.debugger.isAttached() && !wasAlreadyAttached) targetWC.debugger.detach(); } catch (e) { }
             return { success: false, error: err.message };
         }
     });
@@ -1643,9 +2371,8 @@ app.whenReady().then(async () => {
             }
             try {
                 if (brandId) hasCookies = await retrieveAndSaveCookies(brandId, analyzeCookieFile);
-                if (hasCookies && !isYouTube) { // YouTube blocks yt-dlp if logged-in cookies are passed sometimes
-                    args.push('--cookies', analyzeCookieFile);
-                }
+                if (!hasCookies && isYouTube) hasCookies = await prepareYouTubeFallbackCookies(analyzeCookieFile);
+                if (hasCookies) args.push('--cookies', analyzeCookieFile);
                 args.push('--add-header', 'User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
             } catch (e) {
                 console.log('[Main] Cookie export skipped:', e.message);
@@ -1669,7 +2396,7 @@ app.whenReady().then(async () => {
                     console.log('[Main] Analysis failed:', errorData);
                     resolve({
                         success: false,
-                        error: (errorData || '').trim() || 'Could not analyze downloadable formats for this URL.'
+                        error: friendlyDownloadError((errorData || '').trim()) || 'Could not analyze downloadable formats for this URL.'
                     });
                     return;
                 }
@@ -1762,6 +2489,48 @@ app.whenReady().then(async () => {
             return false;
         }
     }
+    // YouTube "Sign in to confirm you're not a bot" anonymous IP par aata hai.
+    // Agar app ke kisi brand workspace me YouTube login hai to usi ke cookies
+    // use karke download/metadata chalau — user ko kuch configure nahi karna padta.
+    const YT_LOGIN_COOKIE_NAMES = new Set([
+        'SAPISID', 'APISID', '__Secure-1PSID', '__Secure-3PSID',
+        '__Secure-1PAPISID', '__Secure-3PAPISID', 'LOGIN_INFO', 'SID', 'HSID'
+    ]);
+    async function findYouTubeLoginBrandId() {
+        try {
+            const brands = (loadData()?.brands || []);
+            for (const brand of brands) {
+                if (!brand?.id) continue;
+                try {
+                    const ses = require('electron').session.fromPartition(`persist:${brand.id}`);
+                    const cookies = await ses.cookies.get({});
+                    const hasLogin = cookies.some(c =>
+                        String(c.domain || '').includes('youtube.com') &&
+                        YT_LOGIN_COOKIE_NAMES.has(c.name)
+                    );
+                    if (hasLogin) return brand.id;
+                } catch (_) { }
+            }
+        } catch (_) { }
+        return null;
+    }
+    async function prepareYouTubeFallbackCookies(cookieFile) {
+        const fallbackBrandId = await findYouTubeLoginBrandId();
+        if (!fallbackBrandId) return false;
+        const ok = await retrieveAndSaveCookies(fallbackBrandId, cookieFile);
+        if (ok) console.log('[CookieBridge] Using YouTube cookies from brand:', fallbackBrandId);
+        return ok;
+    }
+    function friendlyDownloadError(raw) {
+        const text = String(raw || '');
+        if (/Sign in to confirm|not a bot/i.test(text)) {
+            return 'YouTube asked for verification (bot-check). Open any brand workspace, sign in to YouTube there, then press Retry.';
+        }
+        if (/HTTP Error 403/i.test(text)) {
+            return 'YouTube rejected the request (403). Retry in a few minutes or update yt-dlp.';
+        }
+        return text;
+    }
     // 1. Intercept Browser Download Trigger
     // 1. Intercept Browser Download Trigger
     // Intercept Browser Download Trigger (DIRECT DOWNLOAD RESTORED)
@@ -1818,6 +2587,8 @@ app.whenReady().then(async () => {
             eta: 'Starting...',
             timestamp: new Date().toISOString(),
             url: url,
+            downloadType: type || 'video',
+            downloadFormat: format || 'best',
             path: finalDir,
             filePath: finalSavePath
         };
@@ -1857,7 +2628,7 @@ app.whenReady().then(async () => {
                         // Follow redirects
                         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
                             fileStream.close();
-                            try { fs.unlinkSync(filePath); } catch (e) { }
+                            try { fs.unlinkSync(finalSavePath); } catch (e) { }
                             // Re-download from redirect URL
                             const redirectUrl = res.headers.location.startsWith('http') ? res.headers.location : new URL(res.headers.location, url).toString();
                             sendToMainWindow('download-progress', { id: downloadId, progress: 5 });
@@ -1885,7 +2656,7 @@ app.whenReady().then(async () => {
                                 fileStream2.close();
                                 console.error('[DirectDL] Redirect download error:', e.message);
                                 activeDownloadControllers.delete(downloadId);
-                                updateDownloadRecord(downloadId, { status: 'failed' });
+                                updateDownloadRecord(downloadId, { status: 'failed', error: e.message });
                                 sendToMainWindow('download-error', { id: downloadId, error: e.message });
                             });
                             return;
@@ -1893,7 +2664,7 @@ app.whenReady().then(async () => {
                         if (res.statusCode !== 200) {
                             fileStream.close();
                             console.error(`[DirectDL] HTTP ${res.statusCode} for ${url}`);
-                            updateDownloadRecord(downloadId, { status: 'failed' });
+                            updateDownloadRecord(downloadId, { status: 'failed', error: `HTTP ${res.statusCode}` });
                             sendToMainWindow('download-error', { id: downloadId, error: `HTTP ${res.statusCode}` });
                             return;
                         }
@@ -1920,20 +2691,20 @@ app.whenReady().then(async () => {
                         fileStream.close();
                         console.error('[DirectDL] Error:', e.message);
                         activeDownloadControllers.delete(downloadId);
-                        updateDownloadRecord(downloadId, { status: 'failed' });
+                        updateDownloadRecord(downloadId, { status: 'failed', error: e.message });
                         sendToMainWindow('download-error', { id: downloadId, error: e.message });
                     });
                     req.on('timeout', () => {
                         req.destroy();
                         fileStream.close();
                         activeDownloadControllers.delete(downloadId);
-                        updateDownloadRecord(downloadId, { status: 'failed' });
+                        updateDownloadRecord(downloadId, { status: 'failed', error: 'Download timeout' });
                         sendToMainWindow('download-error', { id: downloadId, error: 'Download timeout' });
                     });
                 } catch (e) {
                     console.error('[DirectDL] Exception:', e);
                     activeDownloadControllers.delete(downloadId);
-                    updateDownloadRecord(downloadId, { status: 'failed' });
+                    updateDownloadRecord(downloadId, { status: 'failed', error: e.message });
                     sendToMainWindow('download-error', { id: downloadId, error: e.message });
                 }
             })();
@@ -1955,6 +2726,7 @@ app.whenReady().then(async () => {
                 }
                 let hasCookies = false;
                 if (brandId) hasCookies = await retrieveAndSaveCookies(brandId, cookieFile);
+                if (!hasCookies && isYouTube) hasCookies = await prepareYouTubeFallbackCookies(cookieFile);
                 let args = [
                     url, '--ignore-config', '-o', finalSavePath, '--no-playlist', '--ffmpeg-location', ffmpegDir,
                     '--no-mtime', '--restrict-filenames', '-N', '8'
@@ -2035,7 +2807,7 @@ app.whenReady().then(async () => {
                     if (inactivityTimer) clearInterval(inactivityTimer);
                     try { if (fs.existsSync(cookieFile)) fs.unlinkSync(cookieFile); } catch (e) { }
                     activeDownloadControllers.delete(downloadId);
-                    updateDownloadRecord(downloadId, { status: 'failed' });
+                    updateDownloadRecord(downloadId, { status: 'failed', error: `Failed to start yt-dlp: ${err.message}` });
                     sendToMainWindow('download-error', { id: downloadId, error: `Failed to start yt-dlp: ${err.message}` });
                 });
                 process.stdout.on('data', (data) => {
@@ -2102,7 +2874,7 @@ app.whenReady().then(async () => {
                                 sendToMainWindow('download-complete', { id: downloadId, path: finalDir, filePath: retryOut, filename: path.basename(retryOut) });
                             } else {
                                 activeDownloadControllers.delete(downloadId);
-                                updateDownloadRecord(downloadId, { status: 'failed' });
+                                updateDownloadRecord(downloadId, { status: 'failed', error: 'Image fallback failed' });
                                 sendToMainWindow('download-error', { id: downloadId, error: 'Failed' });
                             }
                         });
@@ -2130,8 +2902,8 @@ app.whenReady().then(async () => {
                                 sendToMainWindow('download-complete', { id: downloadId, path: finalDir });
                             } else {
                                 activeDownloadControllers.delete(downloadId);
-                                updateDownloadRecord(downloadId, { status: 'failed' });
-                                const reason = ((stderrOutput || '').trim().split('\n').slice(-3).join(' | ') || ('Process exited with code ' + code));
+                                const reason = friendlyDownloadError((stderrOutput || '').trim().split('\n').slice(-3).join(' | ') || ('Process exited with code ' + code));
+                                updateDownloadRecord(downloadId, { status: 'failed', error: reason });
                                 sendToMainWindow('download-error', { id: downloadId, error: reason });
                             }
                         });
@@ -2155,10 +2927,10 @@ app.whenReady().then(async () => {
                                 sendToMainWindow('download-complete', { id: downloadId, path: finalDir, filePath: finalSavePath, filename: finalName });
                             } else {
                                 activeDownloadControllers.delete(downloadId);
-                                updateDownloadRecord(downloadId, { status: 'failed' });
                                 const reason = killedByInactivity
                                     ? 'Pinterest stream timed out while fetching HLS (m3u8).'
-                                    : ((stderrOutput || '').trim().split('\n').slice(-3).join(' | ') || ('Process exited with code ' + code));
+                                    : friendlyDownloadError((stderrOutput || '').trim().split('\n').slice(-3).join(' | ') || ('Process exited with code ' + code));
+                                updateDownloadRecord(downloadId, { status: 'failed', error: reason });
                                 sendToMainWindow('download-error', { id: downloadId, error: reason });
                             }
                         });
@@ -2171,17 +2943,17 @@ app.whenReady().then(async () => {
                         sendToMainWindow('download-complete', { id: downloadId, path: finalDir });
                     } else {
                         activeDownloadControllers.delete(downloadId);
-                        updateDownloadRecord(downloadId, { status: 'failed' });
                         const reason = killedByInactivity
                             ? 'Download timed out due to no yt-dlp progress.'
-                            : ((stderrOutput || '').trim().split('\n').slice(-3).join(' | ') || ('Process exited with code ' + code));
+                            : friendlyDownloadError((stderrOutput || '').trim().split('\n').slice(-3).join(' | ') || ('Process exited with code ' + code));
+                        updateDownloadRecord(downloadId, { status: 'failed', error: reason });
                         sendToMainWindow('download-error', { id: downloadId, error: reason });
                     }
                 });
             } catch (error) {
                 console.error('[Download Error]', error);
                 activeDownloadControllers.delete(downloadId);
-                updateDownloadRecord(downloadId, { status: 'failed', eta: 'Error' });
+                updateDownloadRecord(downloadId, { status: 'failed', eta: 'Error', error: error.message });
                 sendToMainWindow('download-error', { id: downloadId, error: error.message });
             }
         })();
@@ -2192,12 +2964,11 @@ app.whenReady().then(async () => {
     if (pendingPermissions.has(requestId)) {
         const { callback, permKey } = pendingPermissions.get(requestId);
         if (remember) {
-            const savedData = loadData();
-            if (!savedData.permissions) savedData.permissions = {};
-            savedData.permissions[permKey] = isAllowed;
-            saveData(savedData);
+            privacySettings.permissions = privacySettings.permissions || {};
+            privacySettings.permissions[permKey] = Boolean(isAllowed);
+            persistPrivacySettings();
         }
-        callback(isAllowed);
+        callback(Boolean(isAllowed));
         pendingPermissions.delete(requestId);
         return true;
     }
@@ -2388,18 +3159,74 @@ app.whenReady().then(async () => {
             return null;
         }
     });
+    // --- Per-workspace "last used upload folder" (so each workspace remembers its own folder) ---
+    const LAST_UPLOAD_DIR_FILE = path.join(app.getPath('userData'), 'last-upload-dirs.json');
+    const readLastUploadDirs = () => {
+        try { return JSON.parse(fs.readFileSync(LAST_UPLOAD_DIR_FILE, 'utf8')); } catch (_) { return {}; }
+    };
+    const getLastUploadDir = (brandId) => {
+        const map = readLastUploadDirs();
+        const key = brandId || '__global__';
+        const dir = map[key] || map.__global__;
+        try { if (dir && fs.existsSync(dir)) return dir; } catch (_) { }
+        return app.getPath('documents');
+    };
+    const rememberLastUploadDir = (brandId, filePath) => {
+        try {
+            if (!filePath) return;
+            const dir = path.dirname(filePath);
+            const map = readLastUploadDirs();
+            const key = brandId || '__global__';
+            map[key] = dir;
+            map.__global__ = dir;
+            fs.writeFileSync(LAST_UPLOAD_DIR_FILE, JSON.stringify(map, null, 2));
+        } catch (_) { }
+    };
+
+    // Webview file uploads (<input type="file"> inside Instagram/YouTube etc.).
+    // The webview preload intercepts the file input and calls this so we can open
+    // the dialog in the WORKSPACE'S OWN last-used folder (instead of one global
+    // folder shared by every workspace). Returns selected absolute paths.
+    ipcMain.handle('smm-choose-upload-files', async (event, opts = {}) => {
+        try {
+            const brandId = getBrandIdForSession(event.sender?.session);
+            const defaultPath = getLastUploadDir(brandId);
+            const filters = Array.isArray(opts.filters) && opts.filters.length ? opts.filters : [
+                { name: 'All Files', extensions: ['*'] }
+            ];
+            const properties = ['openFile'];
+            if (opts.multiple) properties.push('multiSelections');
+            const parent = BrowserWindow.fromWebContents(event.sender?.hostWebContents || event.sender) || mainWindow;
+            const result = await dialog.showOpenDialog(parent, {
+                defaultPath,
+                properties,
+                filters,
+            });
+            if (result.canceled || !result.filePaths || result.filePaths.length === 0) return { canceled: true, files: [] };
+            rememberLastUploadDir(brandId, result.filePaths[0]);
+            return { canceled: false, files: result.filePaths };
+        } catch (e) {
+            console.error('[Main] smm-choose-upload-files failed:', e);
+            return { canceled: true, files: [], error: e.message };
+        }
+    });
+
     // --- Gallery Handlers ---
     // 1. Open File Dialog
     // 1. Open File Dialog
-    ipcMain.handle('open-file-dialog', async (event) => {
+    ipcMain.handle('open-file-dialog', async (event, opts = {}) => {
         console.log('[Main] open-file-dialog called');
         try {
+            const brandId = opts.brandId || getBrandIdForSession(event.sender?.session) || null;
+            const defaultPath = getLastUploadDir(brandId);
             const result = await dialog.showOpenDialog({
+                defaultPath,
                 properties: ['openFile'],
                 filters: [{ name: 'Media', extensions: ['mp4', 'mkv', 'webm', 'jpg', 'png', 'jpeg'] }]
             });
             console.log('[Main] File Dialog Result:', result);
             if (result.canceled || result.filePaths.length === 0) return null;
+            rememberLastUploadDir(brandId, result.filePaths[0]);
             return result.filePaths[0];
         } catch (e) {
             console.error('[Main] File Dialog Error:', e);
@@ -2712,7 +3539,8 @@ app.whenReady().then(async () => {
             const testProxy = (proxyStr) => {
                 return new Promise((resolve) => {
                     const { session, net } = require('electron');
-                    const testPartition = 'persist:proxy_test_' + Date.now() + '_' + Math.floor(Math.random()*10000);
+                    // Non-persistent partition: in-memory-only, no orphaned session folders on disk.
+                    const testPartition = 'proxy_test_' + Date.now() + '_' + Math.floor(Math.random()*10000);
                     const testSession = session.fromPartition(testPartition);
                     
                     testSession.setProxy({ proxyRules: `http://${proxyStr}` }).then(() => {
@@ -2773,6 +3601,15 @@ app.whenReady().then(async () => {
             } else {
                 await targetSession.setProxy({ proxyRules: 'direct://' });
                 console.log(`[Main] IPC: Cleared proxy for brand ${brandId}`);
+            }
+            // Keep WebRTC policy in sync with the proxy setting.
+            const hasProxy = !!(proxyUrl && proxyUrl.trim() !== '');
+            for (const wc of webContents.getAllWebContents()) {
+                try {
+                    if (!wc.isDestroyed() && wc.session === targetSession) {
+                        wc.setWebRTCIPHandlingPolicy(hasProxy ? 'disable_non_proxied_udp' : 'default_public_interface_only');
+                    }
+                } catch (_) { }
             }
             return { success: true };
         } catch (e) {

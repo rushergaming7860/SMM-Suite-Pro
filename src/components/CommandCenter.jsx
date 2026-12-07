@@ -70,6 +70,24 @@ const CommandCenter = ({ brands, isActiveView }) => {
     localStorage.setItem('smm_cc_slots', JSON.stringify(customSlots));
   }, [sessions, customSlots]);
 
+  // Purane install me default group khali save ho gaya tha (brands load hone se
+  // pehle). Ab CommandCenter sirf tab khulne par mount hota hai — ek baar repair.
+  useEffect(() => {
+    if (!brands.length || localStorage.getItem('smm_cc_slots_seeded')) return;
+    setCustomSlots(prev => {
+      const slots = prev['default'];
+      if (!Array.isArray(slots) || slots.some(Boolean)) return prev;
+      const seeded = slots.map((_, i) => brands[i] ? {
+        brandId: brands[i].id,
+        name: brands[i].name,
+        url: 'https://www.instagram.com/',
+        platform: 'Instagram'
+      } : null);
+      localStorage.setItem('smm_cc_slots_seeded', '1');
+      return { ...prev, default: seeded };
+    });
+  }, [brands]);
+
   // UI State
   const [warmUpMode, setWarmUpMode] = useState(false);
   const [aiAgentStates, setAiAgentStates] = useState({}); // { uniqueKey: boolean }
@@ -311,8 +329,7 @@ const CommandCenter = ({ brands, isActiveView }) => {
     const url = slotData.url;
     const brandId = brand.id;
 
-    const mobileUA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Mobile Safari/537.36";
-    const desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36";
+    const mobileUA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36";
 
     // Logic from BrandWorkspace: Force Mobile Domains if Mobile Mode
     let effectiveUrl = url;
@@ -419,13 +436,29 @@ const CommandCenter = ({ brands, isActiveView }) => {
               key={effectiveUrl}
               ref={el => {
                 webviewRefs.current[uniqueKey] = el;
+                if (el) el.dataset.smmMobileMode = isDesktop ? '0' : '1';
                 if (el && !el.dataset.mutedInit) {
                   el.addEventListener('dom-ready', () => {
                     try {
                       el.setAudioMuted(true);
                       setMutedStates(prev => ({ ...prev, [uniqueKey]: true }));
-                      el.insertCSS(`::-webkit-scrollbar{width:4px;height:4px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.07);border-radius:99px}::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,0.35)}::-webkit-scrollbar-corner{background:transparent}`);
+                      const isPhoneMode = el.dataset.smmMobileMode === '1';
+                      const scrollbarCss = isPhoneMode
+                        ? `::-webkit-scrollbar{width:0 !important;height:0 !important;display:none !important} html,body{scrollbar-width:none !important;-ms-overflow-style:none !important}`
+                        : `::-webkit-scrollbar{width:4px;height:4px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.07);border-radius:99px}::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,0.35)}::-webkit-scrollbar-corner{background:transparent}`;
+                      el.insertCSS(scrollbarCss);
                       if (isAgentOn) injectAiScript(el, true);
+                      // Phone mode: switch UA + touch so the site serves its true
+                      // mobile layout. Device metrics are intentionally not touched
+                      // so Ctrl + wheel zoom keeps working. Read the current mode
+                      // from the dataset so it stays correct after a reload.
+                      const wcId = typeof el.getWebContentsId === 'function' ? el.getWebContentsId() : null;
+                      if (wcId && window.electronAPI?.setMobileEmulation) {
+                        window.electronAPI.setMobileEmulation({
+                          webContentsId: wcId,
+                          enabled: el.dataset.smmMobileMode === '1',
+                        });
+                      }
                     } catch (e) { }
                   });
                   el.addEventListener('new-window', (e) => {
@@ -440,7 +473,7 @@ const CommandCenter = ({ brands, isActiveView }) => {
               src={effectiveUrl}
               partition={`persist:${brandId}`}
               style={{ width: '100%', height: '100%', background: 'white' }}
-              useragent={isDesktop ? desktopUA : mobileUA}
+              useragent={isDesktop ? undefined : mobileUA}
               allowpopups="true"
               plugins="true"
             />
